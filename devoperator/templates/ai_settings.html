@@ -161,8 +161,9 @@
             </div>
             <div class="ai-field">
               <label for="ai-model">Model alias <span class="ai-optional" id="ai-model-optional" {% if selected_provider != 'holmes_default' %}hidden{% endif %}>Optional</span></label>
-              <input id="ai-model" name="model" value="{{ settings.model }}" maxlength="160" placeholder="{{ 'Use the HolmesGPT default' if selected_provider == 'holmes_default' else 'Enter a configured alias' }}" spellcheck="false" aria-describedby="ai-model-hint" {% if selected_provider != 'holmes_default' %}required{% endif %}>
-              <p id="ai-model-hint">Configure provider credentials and aliases in HolmesGPT. DevOperator sends the alias with each request.</p>
+              <input id="ai-model" name="model" value="{{ settings.model }}" maxlength="160" placeholder="{{ 'Use the HolmesGPT default' if selected_provider == 'holmes_default' else 'Enter a configured alias' }}" spellcheck="false" aria-describedby="ai-model-hint" {% if selected_provider != 'holmes_default' %}required{% endif %} {% if can_edit_deepseek and deepseek.has_key %}list="managed-models"{% endif %}>
+              {% if can_edit_deepseek and deepseek.has_key %}<datalist id="managed-models"><option value="{{ managed_alias }}">Managed DeepSeek</option></datalist>{% endif %}
+              <p id="ai-model-hint">Enter a HolmesGPT model alias. Managed DeepSeek appears here after you save its API key.</p>
             </div>
             <div class="ai-form-footer"><button class="primary" type="submit">Save AI configuration</button></div>
           </form>
@@ -183,6 +184,35 @@
           <a class="button" href="{{ url_for('holmes_settings') }}">{{ 'Manage connection' if settings.endpoint else 'Configure HolmesGPT' }}</a>
         </section>
       </div>
+      <section class="ai-card" id="deepseek-provider" aria-labelledby="deepseek-heading">
+        <div class="ai-card-heading">
+          <h2 id="deepseek-heading">DeepSeek provider</h2>
+          <p>Configure the model and key for the bundled HolmesGPT connection.</p>
+        </div>
+        {% if can_edit_deepseek %}
+        <form class="ai-form" action="{{ url_for('save_deepseek_settings') }}" method="post">
+          <input type="hidden" name="csrf" value="{{ session.csrf }}">
+          <div class="ai-field">
+            <label for="deepseek-endpoint">API endpoint</label>
+            <input id="deepseek-endpoint" name="endpoint" type="url" value="{{ deepseek.endpoint }}" maxlength="256" required>
+          </div>
+          <div class="ai-field">
+            <label for="deepseek-model">DeepSeek model ID</label>
+            <input id="deepseek-model" name="model" value="{{ deepseek.model }}" maxlength="80" required spellcheck="false">
+          </div>
+          <div class="ai-field">
+            <label for="deepseek-api-key">API key</label>
+            <input id="deepseek-api-key" name="api_key" type="password" maxlength="512" autocomplete="new-password" aria-describedby="deepseek-key-status">
+            <p id="deepseek-key-status">{{ 'Key saved. Leave this field blank to keep it.' if deepseek.has_key else 'Enter your DeepSeek API key.' }}</p>
+          </div>
+          {% if deepseek.has_key %}<label class="ai-check"><input type="checkbox" name="remove_key" value="1"> Remove saved key</label>{% endif %}
+          {% if deepseek.has_key %}<p>Choose <code>{{ managed_alias }}</code> as the global model alias or on an individual connector.</p>{% endif %}
+          <div class="ai-form-footer"><button class="primary" type="submit">Save DeepSeek provider</button></div>
+        </form>
+        {% else %}
+        <p>Choose the bundled HolmesGPT connection to manage DeepSeek here.</p>
+        {% endif %}
+      </section>
       {% endif %}
     </div>
   </main>

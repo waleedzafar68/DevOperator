@@ -26,6 +26,7 @@ x-app-environment: &app-environment
   DEVOPERATOR_RUNDECK_TOKEN: ${DEVOPERATOR_RUNDECK_TOKEN:-}
   DEVOPERATOR_HOLMES_URL: ${DEVOPERATOR_HOLMES_URL:-}
   DEVOPERATOR_HOLMES_LOCAL: "1"
+  DEVOPERATOR_MANAGED_MODELS: "1"
   DEVOPERATOR_HOLMES_TOKEN: ${DEVOPERATOR_HOLMES_TOKEN:-}
   DEVOPERATOR_HOLMES_ENV_AUTH: ${DEVOPERATOR_HOLMES_TOKEN:+1}
   DEVOPERATOR_HOLMES_ALLOWED_ORIGINS: ${DEVOPERATOR_HOLMES_ALLOWED_ORIGINS:-}
@@ -98,9 +99,40 @@ services:
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
 
+  model-gateway:
+    image: devoperator-app:local
+    depends_on:
+      app:
+        condition: service_healthy
+    command: ["python", "-m", "devoperator.model_gateway"]
+    environment:
+      DEVOPERATOR_DB_HOST: db
+      DEVOPERATOR_DB_PASSWORD: ${DEVOPERATOR_DB_PASSWORD:-}
+      DEVOPERATOR_CONNECTOR_KEY_FILE: /home/devoperator/keys/master.key
+      DEVOPERATOR_HOLMES_URL: ${DEVOPERATOR_HOLMES_URL:-}
+      DEVOPERATOR_HOLMES_LOCAL: "1"
+      DEVOPERATOR_MANAGED_MODELS: "1"
+    volumes:
+      - connector-keys:/home/devoperator/keys
+      - model-gateway-auth:/home/devoperator/model-gateway
+    networks: [default, holmes-backend]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8090/healthz', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 8
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
   holmes:
     image: us-central1-docker.pkg.dev/genuine-flight-317411/devel/holmes:0.47.0
-    entrypoint: ["python", "-u", "server.py"]
+    entrypoint: ["python", "-u", "/devoperator-holmes-entrypoint.py"]
+    depends_on:
+      model-gateway:
+        condition: service_healthy
+    group_add: ["10001"]
     env_file:
       - path: ./instance/holmes.env
         required: false
@@ -111,11 +143,14 @@ services:
       ENABLE_TELEMETRY: "false"
       HOLMES_API_KEY: ""
       HOLMES_TOOL_RESULT_STORAGE_ENABLED: "false"
+      LOG_LEVEL: WARNING
       MODEL_LIST_FILE_LOCATION: /etc/holmes/config/model_list.yaml
       ROBUSTA_AI: "false"
     volumes:
       - ./docker/holmes-config.yaml:/root/.holmes/config.yaml:ro
       - ./instance/holmes:/etc/holmes/config:ro
+      - ./docker/holmes-entrypoint.py:/devoperator-holmes-entrypoint.py:ro
+      - model-gateway-auth:/run/devoperator-gateway:ro
     networks: [holmes-backend]
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:5050/healthz"]
@@ -131,6 +166,7 @@ services:
 volumes:
   postgres-data:
   connector-keys:
+  model-gateway-auth:
 
 networks:
   holmes-backend:

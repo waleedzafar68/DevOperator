@@ -4,9 +4,12 @@ openai:
   model: openai/gpt-4.1
   api_key: "{{ env.OPENAI_API_KEY }}"
 
-# deepseek:
-#   model: deepseek/deepseek-chat
+# Managed DeepSeek is also available in DevOperator's AI configuration page.
+# deepseek-direct:
+#   model: openai/deepseek-flash
+#   api_base: https://api.deepseek.com
 #   api_key: "{{ env.DEEPSEEK_API_KEY }}"
+#   max_tokens: 2048
 
 # Replace the model ID with one enabled for your account and region.
 # claude:

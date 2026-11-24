@@ -54,6 +54,34 @@ class AISettingsTests(ConnectorFixture, TestCase):
             self.assertEqual(send.call_args_list[1].args,
                              ('POST', '/api/investigate', {'context': {}, 'model': 'staging-bedrock'}))
 
+    @patch.dict(os.environ, {'DEVOPERATOR_HOLMES_LOCAL': '1', 'DEVOPERATOR_MANAGED_MODELS': '1',
+                             'DEVOPERATOR_HOLMES_URL': ''})
+    def test_managed_deepseek_can_be_saved_and_selected_without_exposing_its_key(self):
+        self.client = self.signed_in_client()
+        route = '/settings/ai/deepseek'
+        endpoint = 'https://api.deepseek.com'
+        key = 'sk-deepseek-fixture-secret'
+        self.assertEqual(self.client.application.test_client().post(route).status_code, 302)
+        self.assertEqual(self.client.post(route, data={'api_key': key}).status_code, 400)
+        self.assertEqual(self.submit(route, endpoint='https://localhost/deepseek',
+                                     model='deepseek-flash', api_key=key).status_code, 400)
+        self.assertEqual(self.submit(route, endpoint=endpoint, model='deepseek-flash', api_key=key).status_code, 303)
+        store = self.client.application.extensions['ai_settings']
+        provider = store.load()['deepseek']
+        self.assertEqual(store.deepseek_credentials(provider['revision'])[1], key)
+        self.assertNotIn(key.encode(), self.config['CONNECTOR_DB'].read_bytes())
+        page = self.client.get('/settings/ai').data
+        self.assertIn(b'devoperator-deepseek', page)
+        self.assertNotIn(key.encode(), page)
+        connector = self.submit('/connectors', name='Managed DeepSeek connector').location
+        self.assertEqual(self.submit(connector + '/ai', model='devoperator-deepseek').status_code, 303)
+        self.assertEqual(self.submit(route, endpoint=endpoint, model='deepseek-v4-pro').status_code, 303)
+        revision = store.load()['deepseek']['revision']
+        self.assertNotEqual(revision, provider['revision'])
+        self.assertEqual(store.deepseek_credentials(revision)[1], key)
+        self.assertEqual(self.submit(route, endpoint=endpoint, model='deepseek-v4-pro', remove_key='1').status_code, 303)
+        self.assertFalse(store.load()['deepseek']['has_key'])
+
     @patch('devoperator.investigation.HolmesClient.investigate')
     @patch('devoperator.investigation.HolmesClient.models', return_value=['workload-model'])
     def test_connector_workflow_applies_model_and_exposes_connector_scoped_activity(self, models, investigate):

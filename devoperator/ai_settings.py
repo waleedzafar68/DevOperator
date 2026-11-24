@@ -10,14 +10,14 @@ from uuid import uuid4
 
 from cryptography.fernet import InvalidToken
 
-from .investigation import BUNDLED_HOLMES_URL, HolmesClient, InvestigationUnavailable
+from .investigation import BUNDLED_HOLMES_URL, MANAGED_DEEPSEEK, HolmesClient, InvestigationUnavailable
 from .managed_ssh import cipher
 
 
 ENVIRONMENTS = ('development', 'staging', 'production')
 PROVIDERS = {
     'holmes_default': {'label': 'HolmesGPT default', 'description': 'Use the default model configured in HolmesGPT.', 'supported': True},
-    'deepseek': {'label': 'DeepSeek', 'description': 'Use a DeepSeek model alias configured in HolmesGPT.', 'supported': True},
+    'deepseek': {'label': 'DeepSeek', 'description': 'Use the managed DeepSeek alias or an alias configured in HolmesGPT.', 'supported': True},
     'openai': {'label': 'OpenAI', 'description': 'Use an OpenAI model alias configured in HolmesGPT.', 'supported': True},
     'claude': {'label': 'Claude', 'description': 'Use an Anthropic Claude alias configured in HolmesGPT.', 'supported': True},
     'bedrock': {'label': 'AWS Bedrock', 'description': 'Use a Bedrock model alias configured in HolmesGPT.', 'supported': True},
@@ -25,6 +25,7 @@ PROVIDERS = {
     'cursor': {'label': 'Cursor', 'description': 'Cursor offers an agent API. HolmesGPT investigations require a model connection.', 'supported': False},
 }
 TEST_SECONDS = 60
+DEEPSEEK_URL = 'https://api.deepseek.com'
 
 
 class AISettings:
@@ -33,6 +34,7 @@ class AISettings:
         self.key_path = key_path
         self.p = registry.param
         self.allow_bundled = os.getenv('DEVOPERATOR_HOLMES_LOCAL') == '1'
+        self.managed_models = self.allow_bundled and os.getenv('DEVOPERATOR_MANAGED_MODELS') == '1'
         self.env_endpoint = os.getenv('DEVOPERATOR_HOLMES_URL', '').strip().rstrip('/')
         if self.allow_bundled and not self.env_endpoint:
             self.env_endpoint = BUNDLED_HOLMES_URL
@@ -84,13 +86,24 @@ class AISettings:
         inherit_token = 'sealed_token' not in document and bool(endpoint)
         configured_token = document.get('sealed_token')
         connection_revision = hashlib.sha256(f"{document.get('connection_revision', '')}|{endpoint}".encode()).hexdigest()
+        deepseek = document.get('deepseek', {})
+        provider_revision = deepseek.get('revision', '')
+        revision = f"{connection_revision}:{document.get('policy_revision', '')}"
+        if provider_revision:
+            revision += f':{provider_revision}'
         return {
             'endpoint': endpoint, 'source': source, 'sealed_token': configured_token,
             'has_token': bool(configured_token or inherit_token and self.has_env_token),
             'inherit_token': inherit_token, 'connection_revision': connection_revision,
-            'revision': f"{connection_revision}:{document.get('policy_revision', '')}",
+            'revision': revision,
             'enabled': document.get('enabled', bool(endpoint and endpoint != BUNDLED_HOLMES_URL)),
             'model': document.get('model', ''), 'provider': document.get('provider', 'holmes_default'),
+            'deepseek': {
+                'endpoint': deepseek.get('endpoint', DEEPSEEK_URL),
+                'model': deepseek.get('model', 'deepseek-flash'),
+                'has_key': bool(deepseek.get('sealed_key')),
+                'revision': provider_revision,
+            },
             'environments': document.get('environments', list(
                 ENVIRONMENTS if self.env_endpoint and not self.env_is_bundled else ENVIRONMENTS[:2]
             )),
@@ -111,12 +124,54 @@ class AISettings:
             raise ValueError('Choose the environments where investigations are allowed.')
         with self._write() as db:
             document = self._document(db, lock=True)
-            if enabled and not self._settings(document)['endpoint']:
+            settings = self._settings(document)
+            if enabled and not settings['endpoint']:
                 raise ValueError('Save a HolmesGPT endpoint before enabling investigations.')
+            if enabled and model == MANAGED_DEEPSEEK and not self.deepseek_available(settings):
+                raise ValueError('Save a DeepSeek API key for bundled HolmesGPT before enabling this model.')
             document.update(enabled=enabled, model=model, provider=provider,
                             environments=[value for value in ENVIRONMENTS if value in environments],
                             policy_revision=uuid4().hex)
             self._save(db, document)
+
+    def deepseek_available(self, settings):
+        return self.managed_models and settings['endpoint'] == BUNDLED_HOLMES_URL and settings['deepseek']['has_key']
+
+    def save_deepseek(self, endpoint, model, key, remove_key):
+        endpoint = endpoint.strip().rstrip('/')
+        if endpoint != DEEPSEEK_URL:
+            raise ValueError('Enter https://api.deepseek.com as the DeepSeek API endpoint.')
+        if not re.fullmatch(r'deepseek-[a-z0-9][a-z0-9.-]{0,68}', model):
+            raise ValueError('Enter a valid DeepSeek model ID, such as deepseek-flash.')
+        if key and (remove_key or not re.fullmatch(r'[A-Za-z0-9_-]{8,512}', key)):
+            raise ValueError('Enter a valid DeepSeek API key or select Remove key.')
+        with self._write() as db:
+            document = self._document(db, lock=True)
+            current = self._settings(document)
+            if not self.managed_models or current['endpoint'] != BUNDLED_HOLMES_URL:
+                raise ValueError('Managed DeepSeek requires bundled HolmesGPT.')
+            previous = document.get('deepseek', {})
+            sealed = previous.get('sealed_key', '')
+            if key:
+                sealed = cipher(self.key_path).encrypt(key.encode()).decode()
+            elif remove_key:
+                sealed = ''
+            updated = {'endpoint': endpoint, 'model': model, 'sealed_key': sealed}
+            if updated != {name: previous.get(name) for name in updated}:
+                document['deepseek'] = {**updated, 'revision': uuid4().hex}
+                self._save(db, document)
+
+    def deepseek_credentials(self, revision):
+        with closing(self.registry.connect()) as db:
+            document = self._document(db)
+        settings = self._settings(document)
+        if not self.deepseek_available(settings) or settings['deepseek']['revision'] != revision:
+            raise InvestigationUnavailable('DeepSeek configuration changed or its API key is missing.')
+        try:
+            key = cipher(self.key_path).decrypt(document['deepseek']['sealed_key'].encode()).decode()
+        except (InvalidToken, OSError, ValueError) as error:
+            raise InvestigationUnavailable('Could not read the saved DeepSeek key.') from error
+        return settings['deepseek'], key
 
     def save_connection(self, endpoint, token, remove_token):
         endpoint = endpoint.strip().rstrip('/')
@@ -161,6 +216,7 @@ class AISettings:
         self._validate_origin(settings['endpoint'])
         return HolmesClient(
             settings['endpoint'], self.token(settings), settings['model'], allow_bundled=self.allow_bundled,
+            managed_revision=settings['deepseek']['revision'] if settings['model'] == MANAGED_DEEPSEEK else '',
         )
 
     def request_test(self):
@@ -202,6 +258,8 @@ class AISettings:
             return False
         try:
             models = self.client(settings).models()
+            if self.managed_models and not self.deepseek_available(settings):
+                models = [model for model in models if model != MANAGED_DEEPSEEK]
             message = (
                 'HolmesGPT responded to the model discovery request.' if models else
                 'HolmesGPT is reachable. Configure a model in HolmesGPT before enabling investigations.'

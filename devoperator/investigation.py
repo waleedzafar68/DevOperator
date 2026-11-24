@@ -26,6 +26,8 @@ MAX_RESPONSE_BYTES = 128 * 1024
 MAX_SUMMARY_CHARS = 6000
 MAX_INVENTORY = 10000
 BUNDLED_HOLMES_URL = 'http://holmes:5050'
+MANAGED_DEEPSEEK = 'devoperator-deepseek'
+MANAGED_MODEL_MARKER = 'DevOperator provider revision '
 STATES = ('created', 'running', 'paused', 'restarting', 'removing', 'exited', 'dead')
 HEALTH = ('healthy', 'unhealthy', 'starting')
 CONTAINER_ID = re.compile(r'[a-fA-F0-9]{12,64}')
@@ -340,7 +342,7 @@ class InvestigationStore:
 
 
 class HolmesClient:
-    def __init__(self, endpoint, token='', model='', *, allow_bundled=False):
+    def __init__(self, endpoint, token='', model='', *, allow_bundled=False, managed_revision=''):
         bundled = allow_bundled and endpoint == BUNDLED_HOLMES_URL
         try:
             if not endpoint or len(endpoint) > 512 or re.search(r'[\x00-\x20\x7f\\]', endpoint):
@@ -361,6 +363,7 @@ class HolmesClient:
         self.token = token
         self.model = model
         self.bundled = bundled
+        self.managed_revision = managed_revision
 
     @classmethod
     def from_environment(cls):
@@ -385,6 +388,8 @@ class HolmesClient:
                     method, self.target.path.rstrip('/') + path,
                     body=json.dumps(payload).encode('utf-8') if payload is not None else None, headers=headers,
                 )
+                if self.managed_revision and method == 'POST' and connection.sock is not None:
+                    connection.sock.settimeout(max(0.1, deadline - monotonic()))
                 with closing(connection.getresponse()) as response:
                     return self._read(response, deadline)
         except (OSError, HTTPException) as error:
@@ -422,6 +427,8 @@ class HolmesClient:
                 ),
                 'stream': False, 'request_source': 'manual_investigation',
             }
+            if self.model == MANAGED_DEEPSEEK:
+                payload['ask'] = f'{MANAGED_MODEL_MARKER}{self.managed_revision}\n' + payload['ask']
         if self.model:
             payload = {**payload, 'model': self.model}
         result = self._request('POST', path, payload)

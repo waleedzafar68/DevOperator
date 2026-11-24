@@ -5,7 +5,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin devoperator \
-    && install -d -o devoperator -g devoperator -m 700 /home/devoperator/keys
+    && install -d -o devoperator -g devoperator -m 700 /home/devoperator/keys /home/devoperator/model-gateway
 
 WORKDIR /app
 COPY requirements.txt .

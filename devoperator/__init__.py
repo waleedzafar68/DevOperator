@@ -20,7 +20,9 @@ from .ai_settings import AISettings, PROVIDERS as AI_PROVIDERS
 from .connectors import ConnectorRegistry, DuplicateConnectorName, PostgresConnectorRegistry, database_url
 from .docker import DemoDocker, InventoryUnavailable, SshDocker
 from .identity import configure_identity
-from .investigation import BUNDLED_HOLMES_URL, InvestigationStore, InvestigationUnavailable, log_container_names, run_next
+from .investigation import (
+    BUNDLED_HOLMES_URL, MANAGED_DEEPSEEK, InvestigationStore, InvestigationUnavailable, log_container_names, run_next,
+)
 from .network import approved_ssh
 from .operations import ConnectorOperations
 from .providers import CONNECTOR_TYPES, ProviderUnavailable, validate_airflow_endpoint, validate_airflow_token
@@ -101,7 +103,12 @@ def create_app(config=None):
 
     def model_aliases(policy):
         result, _ = ai_settings_store.test_status(policy['connection_revision'])
-        return sorted(set((result or {}).get('models', [])) | ({policy['model']} if policy['model'] else set()))
+        aliases = set((result or {}).get('models', [])) | ({policy['model']} if policy['model'] else set())
+        if ai_settings_store.deepseek_available(policy):
+            aliases.add(MANAGED_DEEPSEEK)
+        elif ai_settings_store.managed_models:
+            aliases.discard(MANAGED_DEEPSEEK)
+        return sorted(aliases)
 
     def connector_ai_available(metadata, policy, workflow):
         return bool(app.config['BACKGROUND'] and metadata['kind'] == 'docker_ssh' and metadata['enabled']
@@ -112,9 +119,11 @@ def create_app(config=None):
         return f"{policy['revision']}:{workflow['revision']}"
 
     def log_destination(policy, model):
-        return hashlib.sha256(
-            f"{policy['connection_revision']}:{policy['provider']}:{model or policy['model']}".encode()
-        ).hexdigest()
+        effective_model = model or policy['model']
+        destination = f"{policy['connection_revision']}:{policy['provider']}:{effective_model}"
+        if effective_model == MANAGED_DEEPSEEK:
+            destination += f":{policy['deepseek']['revision']}"
+        return hashlib.sha256(destination.encode()).hexdigest()
 
     def log_capable(policy, connection):
         return bool(ai_settings_store.allow_bundled and policy['endpoint'] == BUNDLED_HOLMES_URL
@@ -126,10 +135,10 @@ def create_app(config=None):
         metadata = operations.metadata(connector_id)
         revision = workflow_revision(policy, workflow)
         if connector_ai_available(metadata, policy, workflow):
-            model = workflow['model']
+            model = workflow['model'] or policy['model']
             if not model or model in model_aliases(policy):
                 try:
-                    return ai_settings_store.client({**policy, 'model': model or policy['model']}), revision
+                    return ai_settings_store.client({**policy, 'model': model}), revision
                 except (ValueError, InvestigationUnavailable):
                     pass
         return None, revision
@@ -203,6 +212,8 @@ def create_app(config=None):
             'ai_settings.html', page=page, settings=safe, providers=AI_PROVIDERS,
             test_result=test_result, test_pending=test_pending, error=error,
             notice='Settings saved.' if request.args.get('saved') == '1' else None,
+            deepseek=settings['deepseek'], managed_alias=MANAGED_DEEPSEEK,
+            can_edit_deepseek=ai_settings_store.managed_models and settings['endpoint'] == BUNDLED_HOLMES_URL,
         ), status
 
     @app.route('/settings/ai', methods=['GET', 'POST'])
@@ -223,6 +234,24 @@ def create_app(config=None):
                 return render_ai_settings('ai', str(error), 400)
             return redirect(url_for('ai_settings', saved=1), code=303)
         return render_ai_settings('ai')
+
+    @app.post('/settings/ai/deepseek')
+    def save_deepseek_settings():
+        if not authorized():
+            return redirect(url_for('login'))
+        if not can_manage_ai():
+            abort(403)
+        require_csrf()
+        try:
+            ai_settings_store.save_deepseek(
+                request.form.get('endpoint', ''), request.form.get('model', '').strip(),
+                request.form.get('api_key', '').strip(), request.form.get('remove_key') == '1',
+            )
+        except ValueError as error:
+            return render_ai_settings('ai', str(error), 400)
+        except OSError:
+            return render_ai_settings('ai', 'Could not store the DeepSeek API key.', 503)
+        return redirect(url_for('ai_settings', saved=1, _anchor='deepseek-provider'), code=303)
 
     @app.route('/settings/holmes', methods=['GET', 'POST'])
     def holmes_settings():
@@ -511,7 +540,8 @@ def create_app(config=None):
         workflow = investigations.settings(connector_id)
         if not connector_ai_available(metadata, policy, workflow):
             abort(409, description='AI investigations are paused or unavailable for this environment.')
-        if workflow['model'] and workflow['model'] not in model_aliases(policy):
+        effective_model = workflow['model'] or policy['model']
+        if effective_model and effective_model not in model_aliases(policy):
             abort(409, description='Review the saved connector model in AI workflow settings.')
         try:
             investigations.enqueue(connector_id, metadata['revision'], actor(), operations.snapshot(connector_id),
