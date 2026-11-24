@@ -74,14 +74,19 @@ if (investigation) {
         activityLength = run.activity.length;
         const evidence = investigation.querySelector('[data-run-evidence]');
         evidence.hidden = !run.evidence;
-        const logs = run.evidence?.logs;
-        evidence.querySelector('[data-run-logs]').hidden = !logs;
-        if (logs) {
-          evidence.querySelector('[data-log-scope]').textContent = logs.container;
-          evidence.querySelector('[data-log-lines]').textContent = logs.status === 'collected'
-            ? logs.lines.join('\n') || 'No log lines were returned in this window.'
-            : logs.reason;
-        }
+        const logs = run.evidence?.logs || [];
+        evidence.querySelector('[data-run-logs]').hidden = logs.length === 0;
+        const logResults = logs.flatMap((log) => {
+          const heading = document.createElement('h5');
+          heading.textContent = log.container;
+          const excerpt = document.createElement('pre');
+          excerpt.className = 'investigation-evidence';
+          excerpt.textContent = log.status === 'collected'
+            ? log.lines.join('\n') || 'No log lines were returned in this window.'
+            : log.reason;
+          return [heading, excerpt];
+        });
+        evidence.querySelector('[data-log-results]').replaceChildren(...logResults);
         evidence.querySelector('[data-evidence-json]').textContent = run.evidence ? JSON.stringify(run.evidence, null, 2) : '';
       }
       updateText('[data-run-summary]', run.summary);

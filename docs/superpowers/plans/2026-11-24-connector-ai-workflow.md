@@ -11,6 +11,7 @@
 - [x] Record queue, inventory, log collection, HolmesGPT request, findings, and terminal failures. Expose a connector-scoped endpoint and poll it while the run is active. Render plain-text evidence and findings. Protect evidence with connector operator access and expire it with the run.
 - [x] Verify the bundled HolmesGPT 0.47.0 chat contract against Compose. Keep the existing external investigation endpoint contract for inventory. Require bundled HolmesGPT for logs, with toolsets disabled. Keep recovery approval and verification separate from AI.
 - [x] Review concurrent settings edits, replacement or expiry of runs, access controls, command and output safety, and historical database compatibility. Run the local and PostgreSQL test suites and smoke-test the running Compose app.
+- [x] Extend the Docker evidence scope to five explicitly selected container names. Split the run’s line budget across approved names, keep per-container evidence and unavailable reasons, and retain existing single-container approvals.
 
 ## Files
 

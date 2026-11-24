@@ -122,9 +122,30 @@ class InvestigationTests(unittest.TestCase):
         collect = Mock()
         self.assertTrue(run_next(self.store, client, lambda _: self.revision, collect=collect))
         collect.assert_not_called()
-        logs = client.investigate.call_args.args[0]['context']['logs']
+        logs = client.investigate.call_args.args[0]['context']['logs'][0]
         self.assertEqual(logs['status'], 'unavailable')
         self.assertIn('approval', logs['reason'])
+
+    def test_log_budget_is_shared_and_a_missing_container_does_not_block_other_evidence(self):
+        self.snapshot['inventory']['containers'].extend([
+            {'id': 'a' * 64, 'name': 'web'},
+            {'id': 'b' * 64, 'name': 'worker'},
+            {'id': 'c' * 64, 'name': 'unapproved'},
+        ])
+        settings = self.store.save_settings(self.connector, paused=False, model='', log_minutes=15, log_lines=200,
+                                            log_container='web, worker\nmissing, web')
+        self.assertEqual(self.store.settings(self.connector)['log_containers'], ['web', 'worker', 'missing'])
+        self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot, settings=settings)
+        client = Mock(model='')
+        client.investigate.return_value = 'Partial evidence.'
+        collect = Mock(side_effect=lambda job, scope: {'status': 'collected', 'lines': [scope['container']]})
+        self.assertTrue(run_next(self.store, client, lambda _: self.revision, collect=collect))
+        self.assertEqual({call.args[1]['id']: call.args[1]['limit'] for call in collect.call_args_list},
+                         {'a' * 64: 67, 'b' * 64: 67})
+        evidence = client.investigate.call_args.args[0]['context']['logs']
+        self.assertEqual([item['container'] for item in evidence], ['web', 'worker', 'missing'])
+        self.assertEqual([item['status'] for item in evidence], ['collected', 'collected', 'unavailable'])
+        self.assertEqual(len({item['evidence_id'] for item in evidence}), 3)
 
     def test_unavailable_model_is_rechecked_before_evidence_submission(self):
         self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot, ai_revision='current')

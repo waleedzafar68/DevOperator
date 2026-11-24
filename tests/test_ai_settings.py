@@ -125,7 +125,7 @@ class AISettingsTests(ConnectorFixture, TestCase):
         self.assertNotIn('b' * 64, ssh.call_args.args[2])
         self.assertEqual(ssh.call_args.kwargs['max_bytes'], 64 * 1024)
         endpoint = '/api' + path + '/investigation'
-        self.assertEqual(self.client.get(endpoint).json['evidence']['logs']['restart_count'], 2)
+        self.assertEqual(self.client.get(endpoint).json['evidence']['logs'][0]['restart_count'], 2)
         self.assertEqual(request.call_args.args[:2], ('POST', '/api/chat'))
         prompt = request.call_args.args[2]['ask']
         view = self.client.get(path).get_data(as_text=True)

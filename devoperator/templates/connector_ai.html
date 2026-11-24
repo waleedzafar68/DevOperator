@@ -36,14 +36,14 @@
       {% if metadata.kind == 'docker_ssh' %}
       <fieldset class="provider-fields">
         <legend>Docker evidence</legend>
-        <p id="log-help">Enter one exact container name to include restart and exit status with redacted Docker logs. Leave it blank for inventory only. Saving approves sharing these excerpts with the named model through {{ endpoint or 'the selected HolmesGPT service' }}.</p>
+        <p id="log-help">Enter up to five exact container names, one per line or separated by commas. Leave this blank for inventory only. Saving approves sharing redacted excerpts with the named model through {{ endpoint or 'the selected HolmesGPT service' }}.</p>
         {% if not log_ready %}<p>Scoped logs require a verified managed SSH password connection and bundled HolmesGPT.</p>{% endif %}
         {% if log_stale %}<p role="status">The connection or model changed. Review this scope before saving it again.</p>{% endif %}
-        <label for="log-container">Container name</label>
-        <input id="log-container" name="log_container" value="{{ workflow.log_container }}" maxlength="128" aria-describedby="log-help" placeholder="orders-api" {% if not log_ready and not workflow.log_container %}disabled{% endif %}>
+        <label for="log-container">Container names</label>
+        <textarea id="log-container" name="log_container" rows="3" maxlength="660" aria-describedby="log-help" placeholder="orders-api&#10;orders-worker" {% if not log_ready and not workflow.log_containers %}disabled{% endif %}>{{ workflow.log_containers|join('\n') }}</textarea>
         <div class="connector-fields">
           <div><label for="log-minutes">Lookback in minutes</label><input id="log-minutes" type="number" name="log_minutes" min="1" max="60" value="{{ workflow.log_minutes }}" required></div>
-          <div><label for="log-lines">Maximum log lines</label><input id="log-lines" type="number" name="log_lines" min="1" max="200" value="{{ workflow.log_lines }}" required></div>
+          <div><label for="log-lines">Total log lines across containers</label><input id="log-lines" type="number" name="log_lines" min="1" max="200" value="{{ workflow.log_lines }}" required></div>
         </div>
       </fieldset>
       {% endif %}

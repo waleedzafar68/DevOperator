@@ -568,7 +568,7 @@ def create_app(config=None):
             endpoint=policy['endpoint'], policy_revision=policy['revision'],
             log_connection_revision=connection['revision'] if connection else '',
             log_ready=log_capable(policy, connection),
-            log_stale=bool(workflow['log_container'] and not (log_capable(policy, connection)
+            log_stale=bool(workflow['log_containers'] and not (log_capable(policy, connection)
                            and connection['revision'] == workflow['log_connection']
                            and log_destination(policy, workflow['model']) == workflow['log_destination'])),
             error=error, saved=request.args.get('saved') == '1',

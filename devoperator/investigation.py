@@ -6,6 +6,7 @@ import re
 import ssl
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -29,7 +30,7 @@ STATES = ('created', 'running', 'paused', 'restarting', 'removing', 'exited', 'd
 HEALTH = ('healthy', 'unhealthy', 'starting')
 CONTAINER_ID = re.compile(r'[a-fA-F0-9]{12,64}')
 AI_DEFAULTS = {
-    'revision': '', 'paused': False, 'model': '', 'log_container': '',
+    'revision': '', 'paused': False, 'model': '', 'log_containers': [],
     'log_minutes': 15, 'log_lines': 200, 'log_connection': '', 'log_destination': '',
 }
 CREDENTIAL_LINE = re.compile(r'(?i)\b(authorization|password|api[ _-]?key|token)(\s*[:=]\s*)[^\r\n]+')
@@ -151,24 +152,28 @@ class InvestigationStore:
         with closing(self.registry.connect()) as db:
             row = db.execute(f'SELECT settings FROM connector_ai_workflows WHERE connector_id = {self.param}',
                              (connector_id,)).fetchone()
-        return {**AI_DEFAULTS, **(json.loads(row['settings']) if row else {})}
+        saved = json.loads(row['settings']) if row else {}
+        if previous := saved.pop('log_container', ''):
+            saved.setdefault('log_containers', [previous])
+        return {**AI_DEFAULTS, **saved}
 
     def save_settings(self, connector_id, *, paused, model, log_container, log_minutes, log_lines,
                       log_connection='', log_destination='', metadata_revision=None):
         if model and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}', model):
             raise ValueError('Choose a valid HolmesGPT model alias.')
-        if log_container and not LOG_CONTAINER_NAME.fullmatch(log_container):
-            raise ValueError('Enter one exact Docker container name.')
+        containers = list(dict.fromkeys(re.findall(r'[^,\s]+', log_container)))
+        if len(containers) > 5 or any(not LOG_CONTAINER_NAME.fullmatch(name) for name in containers):
+            raise ValueError('Enter up to five exact Docker container names, separated by commas or newlines.')
         try:
             minutes, lines = int(log_minutes), int(log_lines)
-            if not (1 <= minutes <= 60 and 1 <= lines <= 200):
+            if not (1 <= minutes <= 60 and max(1, len(containers)) <= lines <= 200):
                 raise ValueError
         except (TypeError, ValueError) as error:
-            raise ValueError('Choose a log window of 1–60 minutes and a limit of 1–200 lines.') from error
+            raise ValueError('Choose a window of 1–60 minutes and a total limit of up to 200 lines, with at least one line per container.') from error
         settings = {
-            'revision': uuid4().hex, 'paused': paused, 'model': model, 'log_container': log_container,
-            'log_minutes': minutes, 'log_lines': lines, 'log_connection': log_connection if log_container else '',
-            'log_destination': log_destination if log_container else '',
+            'revision': uuid4().hex, 'paused': paused, 'model': model, 'log_containers': containers,
+            'log_minutes': minutes, 'log_lines': lines, 'log_connection': log_connection if containers else '',
+            'log_destination': log_destination if containers else '',
         }
         p = self.param
         with self._write() as db:
@@ -191,10 +196,13 @@ class InvestigationStore:
         activity = json.loads(row['activity'])
         if row['status'] == 'failed' and (not activity or activity[-1]['stage'] != 'failed'):
             activity.append({'stage': 'failed', 'message': row['error'], 'at': _iso(row['finished_at'])})
+        context = json.loads(row['payload']).get('context')
+        if context and isinstance(context.get('logs'), dict):
+            context['logs'] = [context['logs']]
         return {
             'id': row['id'], 'status': row['status'], 'summary': row['summary'], 'error': row['error'],
             'created_at': _iso(row['created_at']), 'finished_at': _iso(row['finished_at']),
-            'activity': activity, 'evidence': json.loads(row['payload']).get('context'),
+            'activity': activity, 'evidence': context,
         }
 
     def latest(self, connector_id, revision):
@@ -212,16 +220,20 @@ class InvestigationStore:
             raise ValueError('Configure this connector before requesting an investigation.')
         now = time()
         payload, fresh_until = _snapshot_payload(connector_id, snapshot, now)
-        if settings and settings['log_container']:
-            matches = [row.get('id') for row in snapshot['inventory']['containers']
-                       if isinstance(row, dict) and row.get('name') == settings['log_container']]
-            identity = matches[0] if len(matches) == 1 else None
-            payload['log_scope'] = {
-                'id': identity if isinstance(identity, str) and re.fullmatch(r'[a-f0-9]{64}', identity) else None,
-                'container': settings['log_container'], 'minutes': settings['log_minutes'],
-                'limit': settings['log_lines'], 'connection': settings['log_connection'],
-                'approved': log_destination is None or settings['log_destination'] == log_destination,
-            }
+        if settings and (containers := settings['log_containers']):
+            line_limit, extra_lines = divmod(settings['log_lines'], len(containers))
+            scopes = []
+            for index, name in enumerate(containers):
+                matches = [row.get('id') for row in snapshot['inventory']['containers']
+                           if isinstance(row, dict) and row.get('name') == name]
+                identity = matches[0] if len(matches) == 1 else None
+                scopes.append({
+                    'id': identity if isinstance(identity, str) and re.fullmatch(r'[a-f0-9]{64}', identity) else None,
+                    'container': name, 'minutes': settings['log_minutes'],
+                    'limit': line_limit + int(index < extra_lines), 'connection': settings['log_connection'],
+                    'approved': log_destination is None or settings['log_destination'] == log_destination,
+                })
+            payload['log_scopes'] = scopes
         p = self.param
         activity = json.dumps([_event('queue', f'Investigation requested by {actor or "operator"}.')])
         parameters = (connector_id, uuid4().hex, revision, actor or '', json.dumps(payload), now, fresh_until,
@@ -417,6 +429,30 @@ class HolmesClient:
         raise InvestigationUnavailable('The HolmesGPT investigation response timed out.')
 
 
+def _gather_logs(job, scopes, collect):
+    def gather(entry):
+        index, scope = entry
+        if not scope['approved']:
+            evidence = {'status': 'unavailable', 'reason': 'Review log approval for the current HolmesGPT destination and model.'}
+        elif collect and scope['id']:
+            evidence = collect(job, scope)
+            if evidence['status'] == 'collected':
+                remaining = 12000 // len(scopes)
+                excerpts = []
+                for line in reversed(evidence['lines']):
+                    if len(line) > remaining:
+                        break
+                    excerpts.append(line)
+                    remaining -= len(line)
+                evidence = {**evidence, 'lines': list(reversed(excerpts))}
+        else:
+            evidence = {'status': 'unavailable', 'reason': 'The configured container was absent from fresh inventory.'}
+        return {'evidence_id': f'docker-logs-{index + 1}', 'container': scope['container'], **evidence}
+
+    with ThreadPoolExecutor(max_workers=len(scopes)) as executor:
+        return list(executor.map(gather, enumerate(scopes)))
+
+
 def run_next(store, client, current_revision, *, ai_revision=None, prepare=None, collect=None):
     job = store.claim()
     if job is None:
@@ -432,21 +468,18 @@ def run_next(store, client, current_revision, *, ai_revision=None, prepare=None,
         store.finish(job, error='AI settings changed or investigations were paused. Run a new investigation when enabled.')
         return True
     payload = json.loads(job['payload'])
-    scope = payload.pop('log_scope', None)
+    legacy_scope = payload.pop('log_scope', None)
+    scopes = payload.pop('log_scopes', [legacy_scope] if legacy_scope else [])
     if not store.record(job, 'inventory', 'Loaded the fresh Docker inventory snapshot.', payload):
         return True
-    if scope:
-        if not store.record(job, 'logs', f"Collecting scoped Docker evidence for {scope['container']}.", payload):
+    if scopes:
+        names = ', '.join(scope['container'] for scope in scopes)
+        if not store.record(job, 'logs', f'Collecting scoped Docker evidence for {names}.', payload):
             return True
-        if not scope['approved']:
-            evidence = {'status': 'unavailable', 'reason': 'Review log approval for the current HolmesGPT destination and model.'}
-        elif collect and scope['id']:
-            evidence = collect(job, scope)
-        else:
-            evidence = {'status': 'unavailable', 'reason': 'The configured container was absent from fresh inventory.'}
-        payload['context']['logs'] = {'evidence_id': 'docker-logs', 'container': scope['container'], **evidence}
-        message = 'Collected scoped Docker evidence.' if evidence['status'] == 'collected' else evidence['reason']
-        if not store.record(job, 'logs', message, payload):
+        evidence = _gather_logs(job, scopes, collect)
+        payload['context']['logs'] = evidence
+        available = sum(row['status'] == 'collected' for row in evidence)
+        if not store.record(job, 'logs', f'Collected Docker evidence from {available} of {len(scopes)} configured containers.', payload):
             return True
     if current_revision(connector_id) != revision or time() >= job['fresh_until']:
         store.finish(job, error='The connector changed or the inventory expired during collection.')

@@ -218,8 +218,12 @@
             {% set logs = investigation.evidence.logs if investigation.evidence else none %}
             <div data-run-logs {% if not logs %}hidden{% endif %}>
               <h4>Docker logs</h4>
-              <p data-log-scope>{% if logs %}{{ logs.container }}{% endif %}</p>
-              <pre class="investigation-evidence" data-log-lines>{% if logs %}{{ (logs.lines|join('\n') or 'No log lines were returned in this window.') if logs.status == 'collected' else logs.reason }}{% endif %}</pre>
+              <div data-log-results>
+                {% for log in logs or [] %}
+                <h5>{{ log.container }}</h5>
+                <pre class="investigation-evidence">{{ (log.lines|join('\n') or 'No log lines were returned in this window.') if log.status == 'collected' else log.reason }}</pre>
+                {% endfor %}
+              </div>
             </div>
             <details>
               <summary>Evidence details</summary>
@@ -233,7 +237,7 @@
         {% if can_investigate and inventory.checked_at and not inventory.error and not inventory.stale %}
         <form method="post" data-run-request action="{{ url_for('investigate_connector', connector_id=active.id) }}">
           <input type="hidden" name="csrf" value="{{ session.csrf }}">
-          <button class="button" type="submit" {% if investigation and investigation.status in ['queued', 'running'] %}disabled{% endif %}>{{ 'Analyze inventory and logs' if ai_workflow.log_container else 'Analyze inventory' }}</button>
+          <button class="button" type="submit" {% if investigation and investigation.status in ['queued', 'running'] %}disabled{% endif %}>{{ 'Analyze inventory and logs' if ai_workflow.log_containers else 'Analyze inventory' }}</button>
         </form>
         {% endif %}
       </section>
