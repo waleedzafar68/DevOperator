@@ -1,0 +1,190 @@
+{% extends 'base.html' %}
+{% set holmes_page = page == 'holmes' %}
+{% block title %}{{ 'HolmesGPT' if holmes_page else 'AI configuration' }} · DevOperator{% endblock %}
+{% block body %}
+<link rel="stylesheet" href="{{ url_for('static', filename='ai-settings.css') }}">
+<script defer src="{{ url_for('static', filename='ai-settings.js') }}"></script>
+
+<div class="shell ai-shell">
+  <aside class="sidebar">
+    <a class="brand" href="{{ url_for('dashboard') }}"><span class="brand-mark" aria-hidden="true">›_</span>DevOperator</a>
+    <nav aria-label="Settings">
+      <span class="nav-caption">Workspace</span>
+      <a class="nav-link" href="{{ url_for('dashboard') }}">Connectors</a>
+      <span class="nav-caption ai-sidebar-group">Settings</span>
+      <a class="nav-link" href="{{ url_for('ai_settings') }}" {% if not holmes_page %}aria-current="page"{% endif %}>AI configuration</a>
+      <a class="nav-link" href="{{ url_for('holmes_settings') }}" {% if holmes_page %}aria-current="page"{% endif %}>HolmesGPT</a>
+    </nav>
+  </aside>
+
+  <main class="workspace ai-workspace">
+    <header class="topbar">
+      <span>Settings <span aria-hidden="true">/</span> <strong>{{ 'HolmesGPT' if holmes_page else 'AI configuration' }}</strong></span>
+      {% if settings.enabled and settings.endpoint %}
+        <span class="pill success"><span class="dot green"></span>Investigations enabled</span>
+      {% elif settings.enabled %}
+        <span class="pill warning">Endpoint required</span>
+      {% else %}
+        <span class="pill neutral">Investigations paused</span>
+      {% endif %}
+    </header>
+
+    <div class="content ai-content">
+      <div class="page-heading ai-heading">
+        <div>
+          {% if holmes_page %}
+          <h1>HolmesGPT</h1>
+          <p>Connect DevOperator to your investigation service and verify that its API responds.</p>
+          {% else %}
+          <h1>AI configuration</h1>
+          <p>Choose where operators can request read-only investigations and which model HolmesGPT uses.</p>
+          {% endif %}
+        </div>
+        <a class="button ai-context-link" href="{{ url_for('ai_settings') if holmes_page else url_for('holmes_settings') }}">
+          {{ 'AI policy' if holmes_page else 'HolmesGPT connection' }} <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+
+      {% if error %}
+      <p class="error-message ai-feedback" role="alert">{{ error }}</p>
+      {% endif %}
+      {% if notice %}
+      <p class="ai-feedback ai-success" role="status">{{ notice }}</p>
+      {% endif %}
+
+      {% if holmes_page %}
+      <div class="ai-grid">
+        <section class="ai-card" aria-labelledby="connection-heading">
+          <div class="ai-card-heading">
+            <h2 id="connection-heading">API connection</h2>
+            <p>Use the bundled Compose endpoint or the HTTPS base address of your HolmesGPT service.</p>
+          </div>
+          <form class="ai-form" action="{{ url_for('holmes_settings') }}" method="post">
+            <input type="hidden" name="csrf" value="{{ session.csrf }}">
+            <div class="ai-field">
+              <label for="holmes-endpoint">HolmesGPT URL</label>
+              <input id="holmes-endpoint" name="endpoint" type="url" inputmode="url" autocomplete="off" value="{{ settings.endpoint }}" placeholder="https://holmes.example.com" spellcheck="false" aria-describedby="holmes-endpoint-hint">
+              <p id="holmes-endpoint-hint">Include any reverse proxy prefix. DevOperator adds the API path.</p>
+            </div>
+            <div class="ai-field">
+              <label for="holmes-token">Bearer token <span class="ai-optional">Optional</span></label>
+              <input id="holmes-token" name="token" type="password" autocomplete="new-password" aria-describedby="holmes-token-hint">
+              <p id="holmes-token-hint">{% if settings.has_token %}Leave blank to keep the current token. Enter a new token to replace it.{% else %}Enter a token if your HolmesGPT endpoint requires one. DevOperator stores it encrypted.{% endif %}</p>
+              {% if settings.has_token %}
+              <label class="ai-check ai-remove-token"><input type="checkbox" name="remove_token" value="1"> Remove current token</label>
+              {% endif %}
+            </div>
+            <div class="ai-form-footer"><button class="primary" type="submit">Save connection</button></div>
+          </form>
+        </section>
+        <section class="ai-card ai-test-card" aria-labelledby="test-heading">
+          <div class="ai-card-heading">
+            <h2 id="test-heading">Connection test</h2>
+            <p>Check the saved endpoint by requesting its model list.</p>
+          </div>
+          <dl class="ai-definition">
+            <div><dt>Endpoint</dt><dd>{% if settings.endpoint %}<code>{{ settings.endpoint }}</code>{% else %}Not configured{% endif %}</dd></div>
+            <div><dt>Authentication</dt><dd>{{ 'Token configured' if settings.has_token else 'No token configured' }}</dd></div>
+            {% if settings.source in ('environment', 'saved', 'bundled') %}
+            <div><dt>Configuration source</dt><dd>{{ {'environment': 'Environment', 'saved': 'Saved settings', 'bundled': 'Local Docker Compose'}[settings.source] }}</dd></div>
+            {% endif %}
+          </dl>
+          <form action="{{ url_for('test_holmes_settings') }}" method="post">
+            <input type="hidden" name="csrf" value="{{ session.csrf }}">
+            <button class="button ai-test-button" type="submit" {% if not settings.endpoint or test_pending %}disabled{% endif %}>Test connection</button>
+          </form>
+          {% if test_pending %}
+          <p class="ai-test-result ai-pending" role="status" data-connector-pending="{{ url_for('holmes_settings') }}">Checking the saved connection…</p>
+          {% elif test_result %}
+          <div class="ai-test-result {{ 'ai-success' if test_result.ok else 'ai-failure' }}" role="{{ 'status' if test_result.ok else 'alert' }}">
+            <p>{{ test_result.message }}</p>
+            {% if test_result.models %}
+            <div class="ai-model-list" aria-label="Available model aliases">
+              {% for model in test_result.models %}<code>{{ model }}</code>{% endfor %}
+            </div>
+            {% endif %}
+          </div>
+          {% endif %}
+        </section>
+      </div>
+      {% else %}
+      {% set stages = [
+        ('evidence', 'Evidence', 'Docker snapshot', 'DevOperator', 'The worker collects a fresh inventory snapshot for the selected connector and prepares normalized container observations for the investigation.'),
+        ('queue', 'Queue', 'Operator request', 'DevOperator', 'When an operator requests an investigation, DevOperator checks the environment policy and queues one job tied to the connector revision.'),
+        ('holmes', 'HolmesGPT', 'Read-only analysis', 'HolmesGPT', 'HolmesGPT receives the scoped observations and uses the configured model to analyze the symptoms. Connector credentials stay in DevOperator.'),
+        ('findings', 'Findings', 'Operator review', 'Operator', 'DevOperator displays the returned analysis on the connector. The operator reviews the findings and checks the available evidence.'),
+        ('recovery', 'Recovery', 'Separate approval', 'DevOperator and Rundeck', 'If an operator requests the staging restart, DevOperator requires a separate approval. Rundeck runs the approved job and DevOperator checks recovery independently.')
+      ] %}
+      <section class="ai-flow" aria-labelledby="workflow-heading" data-ai-flow>
+        <div class="ai-flow-heading">
+          <div><h2 id="workflow-heading">Investigation path</h2><p>Select a step to inspect the handoff.</p></div>
+          <span class="ai-flow-scope"><span class="dot green"></span>Read-only analysis</span>
+        </div>
+        <div class="ai-flow-steps" role="tablist" aria-label="Investigation steps">
+          {% for id, label, subtitle, owner, description in stages %}
+          <button class="ai-flow-step" type="button" role="tab" id="step-{{ id }}" aria-controls="flow-{{ id }}" aria-selected="{{ 'true' if loop.first else 'false' }}" tabindex="{{ '0' if loop.first else '-1' }}">
+            <strong>{{ label }}</strong><span>{{ subtitle }}</span>
+          </button>
+          {% endfor %}
+        </div>
+        {% for id, label, subtitle, owner, description in stages %}
+        <div id="flow-{{ id }}" class="ai-flow-detail" role="tabpanel" aria-labelledby="step-{{ id }}" tabindex="0" {% if not loop.first %}hidden{% endif %}>
+          <div><strong>{{ label }}</strong><span>{{ owner }}</span></div>
+          <p>{{ description }}</p>
+        </div>
+        {% endfor %}
+      </section>
+
+      <div class="ai-grid">
+        <section class="ai-card" aria-labelledby="policy-heading">
+          <div class="ai-card-heading"><h2 id="policy-heading">Investigation policy</h2><p>Apply settings to new operator-requested investigations.</p></div>
+          <form class="ai-form" action="{{ url_for('ai_settings') }}" method="post">
+            <input type="hidden" name="csrf" value="{{ session.csrf }}">
+            <label class="ai-check ai-enabled"><input type="checkbox" name="enabled" value="1" {% if settings.enabled %}checked{% endif %}> Enable AI investigations</label>
+            <fieldset class="ai-field ai-environments">
+              <legend>Allowed environments</legend>
+              <div>
+                {% for environment in ['development', 'staging', 'production'] %}
+                <label class="ai-check"><input type="checkbox" name="environments" value="{{ environment }}" {% if environment in settings.environments %}checked{% endif %}>{{ environment|capitalize }}</label>
+                {% endfor %}
+              </div>
+            </fieldset>
+            {% set selected_provider = settings.provider|default('holmes_default', true) %}
+            <div class="ai-field">
+              <label for="ai-provider">Model provider</label>
+              <select id="ai-provider" name="provider" aria-describedby="ai-provider-hint">
+                {% for key, provider in providers|default({})|items %}
+                <option value="{{ key }}" data-description="{{ provider.description }}" {% if key == selected_provider %}selected{% endif %} {% if not provider.supported %}disabled{% endif %}>{{ provider.label }}{% if key == 'cursor' %} · agent integration{% endif %}{% if not provider.supported %} unavailable for HolmesGPT{% endif %}</option>
+                {% endfor %}
+              </select>
+              <p id="ai-provider-hint">{% if providers and selected_provider in providers %}{{ providers[selected_provider].description }}{% else %}Select the provider behind your HolmesGPT model alias.{% endif %}</p>
+            </div>
+            <div class="ai-field">
+              <label for="ai-model">Model alias <span class="ai-optional" id="ai-model-optional" {% if selected_provider != 'holmes_default' %}hidden{% endif %}>Optional</span></label>
+              <input id="ai-model" name="model" value="{{ settings.model }}" maxlength="160" placeholder="{{ 'Use the HolmesGPT default' if selected_provider == 'holmes_default' else 'Enter a configured alias' }}" spellcheck="false" aria-describedby="ai-model-hint" {% if selected_provider != 'holmes_default' %}required{% endif %}>
+              <p id="ai-model-hint">Configure provider credentials and aliases in HolmesGPT. DevOperator sends the alias with each request.</p>
+            </div>
+            <div class="ai-form-footer"><button class="primary" type="submit">Save AI configuration</button></div>
+          </form>
+        </section>
+        <section class="ai-card ai-status-card" aria-labelledby="service-heading">
+          <div class="ai-card-heading">
+            <h2 id="service-heading">Investigation service</h2>
+            <p>HolmesGPT handles analysis for eligible connectors.</p>
+          </div>
+          <dl class="ai-definition">
+            <div><dt>Endpoint</dt><dd>{% if settings.endpoint %}<code>{{ settings.endpoint }}</code>{% else %}Not configured{% endif %}</dd></div>
+            {% if providers and selected_provider in providers %}
+            <div><dt>Provider</dt><dd>{{ providers[selected_provider].label }}</dd></div>
+            {% endif %}
+            <div><dt>Model</dt><dd>{{ settings.model or 'HolmesGPT default' }}</dd></div>
+            <div><dt>Trigger</dt><dd>Operator request</dd></div>
+          </dl>
+          <a class="button" href="{{ url_for('holmes_settings') }}">{{ 'Manage connection' if settings.endpoint else 'Configure HolmesGPT' }}</a>
+        </section>
+      </div>
+      {% endif %}
+    </div>
+  </main>
+</div>
+{% endblock %}

@@ -1,0 +1,18 @@
+# DevOperator supplies bounded evidence. Local Holmes stays advisory.
+toolsets:
+  bash:
+    enabled: false
+  connectivity_check:
+    enabled: false
+  core_investigation:
+    enabled: false
+  internet:
+    enabled: false
+  kubernetes/core:
+    enabled: false
+  kubernetes/logs:
+    enabled: false
+  robusta:
+    enabled: false
+  skills:
+    enabled: false

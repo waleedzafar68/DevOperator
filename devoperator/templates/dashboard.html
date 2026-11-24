@@ -1,0 +1,257 @@
+{% extends 'base.html' %}
+{% block title %}{{ provider.inventory_label if provider else 'Docker inventory' }} · DevOperator{% endblock %}
+{% block body %}
+<div class="shell">
+  <aside class="sidebar">
+    <a class="brand" href="{{ url_for('dashboard') }}"><span class="brand-mark" aria-hidden="true">›_</span>DevOperator</a>
+    <nav aria-label="Connectors">
+      <span class="nav-caption">Connectors</span>
+      {% for connector in connectors %}
+      <a class="nav-link" href="{{ url_for('dashboard', connector_id=connector.id) }}" {% if active and active.id == connector.id %}aria-current="page"{% endif %}>
+        <span class="nav-icon" aria-hidden="true">▤</span><span>{{ connector.name }}</span>
+      </a>
+      {% else %}
+      <a class="nav-link" href="{{ url_for('dashboard') }}" aria-current="page"><span class="nav-icon" aria-hidden="true">▤</span>Docker on VM</a>
+      {% endfor %}
+      {% if can_create and inventory.mode != 'demo' %}
+      <a class="add-connector" href="{{ url_for('connector_form', _method='GET') }}">+ Add connector</a>
+      {% endif %}
+      {% if can_manage_ai %}
+      <span class="nav-caption settings-nav-group">Settings</span>
+      <a class="nav-link" href="{{ url_for('ai_settings') }}">AI configuration</a>
+      <a class="nav-link" href="{{ url_for('holmes_settings') }}">HolmesGPT</a>
+      {% endif %}
+    </nav>
+    <div class="account">
+      <div class="avatar" aria-hidden="true">{{ operator[:1]|upper }}</div>
+      <div class="user"><strong>{{ operator }}</strong><span>{{ 'Team member' if config.TEAM_LOGIN else 'Local operator' }}</span></div>
+      <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <button type="submit" class="sign-out">Sign out</button>
+      </form>
+    </div>
+  </aside>
+  <main class="workspace">
+    <header class="topbar">
+      <span>Connectors <span aria-hidden="true">/</span> <strong>{{ active.name if active else 'Docker on VM' }}</strong></span>
+      <span class="mode">
+        <span class="dot {{ 'green' if inventory.mode == 'live' and not inventory.error and not inventory.stale and metadata.enabled else '' }}"></span>
+        {% if metadata and not metadata.enabled %}Disabled
+        {% elif inventory.stale %}Stale inventory
+        {% else %}{{ {'demo': 'Demo data', 'live': 'Live connector', 'unconfigured': 'Setup required'}[inventory.mode] }}{% endif %}
+      </span>
+    </header>
+    <div class="content">
+      <div class="page-heading">
+        <div><h1>{{ provider.inventory_label if provider else 'Docker inventory' }}</h1>
+        <p>{{ 'Workflow inventory from your Airflow scheduler.' if provider and provider.key == 'airflow' else 'Container state and health on your Docker VM.' }}</p></div>
+        {% if background and can_test and metadata.enabled and (provider.key == 'airflow' or setup and setup.fingerprint or active.target) %}
+        <form method="post" action="{{ url_for('test_connector', connector_id=active.id) }}">
+          <input type="hidden" name="csrf" value="{{ session.csrf }}">
+          <button class="button refresh" type="submit" {% if inventory.job_pending %}disabled{% endif %}>{{ 'Test connection' if not inventory.checked_at else 'Refresh inventory' }}</button>
+        </form>
+        {% elif not background and inventory.mode != 'unconfigured' %}
+        <a class="button refresh" href="{{ url_for('dashboard', connector_id=active.id if active else none) }}"><span aria-hidden="true">↻</span> Refresh inventory</a>
+        {% endif %}
+      </div>
+
+      <section class="connection" aria-label="Connection details">
+        <div class="connection-icon" aria-hidden="true">▤</div>
+        <div class="connection-target"><strong>{{ active.name if active else inventory.target or 'No VM configured' }}</strong>
+          <span>{% if inventory.mode == 'demo' %}Sample Docker host{% elif provider %}{{ provider.label }}{% if inventory.target %} · {{ inventory.target }}{% endif %}{% else %}Docker Engine via SSH{% endif %}</span>
+          {% if metadata %}<span>{{ metadata.environment|capitalize }}{% if metadata.team %} · {{ metadata.team }}{% endif %}{% if metadata.owner %} · Owner {{ metadata.owner }}{% endif %}</span>{% endif %}
+        </div>
+        <div class="connection-status">
+          {% if metadata and not metadata.enabled %}<span class="pill neutral">Disabled</span>
+          {% elif inventory.job_pending %}<span class="pill neutral" data-connector-pending="{{ url_for('dashboard', connector_id=active.id) }}" role="status">Collecting inventory…</span>
+          {% elif inventory.error %}<span class="pill warning"><span class="dot amber"></span>Unavailable</span>
+          {% elif inventory.mode == 'unconfigured' %}<span class="pill neutral">Unconfigured</span>
+          {% elif inventory.mode == 'demo' %}<span class="pill neutral">Sample inventory</span>
+          {% else %}<span class="pill success"><span class="dot green"></span>Connected</span>{% endif %}
+          {% if inventory.checked_at %}<time datetime="{{ inventory.checked_at }}" title="Last successful collection">{{ inventory.checked_at[:10] }} {{ inventory.checked_at[11:19] }} UTC</time>{% endif %}
+          {% if can_edit %}<a class="button" href="{{ url_for('connector_form', connector_id=active.id) }}">Edit connector</a>{% endif %}
+        </div>
+      </section>
+      {% if metadata and (metadata.config.logs_url or metadata.config.metrics_url) %}
+      <section class="connector-links" aria-label="Observability links">
+        {% if metadata.config.logs_url %}<a class="button" href="{{ metadata.config.logs_url }}" target="_blank" rel="noopener noreferrer">Open logs</a>{% endif %}
+        {% if metadata.config.metrics_url %}<a class="button" href="{{ metadata.config.metrics_url }}" target="_blank" rel="noopener noreferrer">Open metrics</a>{% endif %}
+      </section>
+      {% endif %}
+
+      {% if setup and can_edit and metadata.enabled %}
+      <details class="setup-card" {% if not setup.verified or inventory.error %}open{% endif %}>
+        <summary>SSH setup and connection test</summary>
+        <div class="setup-steps">
+          <div>
+            {% if setup.using_password %}
+            <h2>SSH password</h2>
+            <p>The saved password is used for the SSH user shown above. The user needs permission to list Docker containers.</p>
+            <a class="button" href="{{ url_for('connector_form', connector_id=active.id, _anchor='auth-method') }}">Update SSH password</a>
+            {% else %}
+            <h2>Authorize the DevOperator key</h2>
+            <p>Add this line to the SSH user's <code>~/.ssh/authorized_keys</code> on the VM. It limits this key to listing containers.</p>
+            <label for="authorized-key">Restricted authorized_keys entry</label>
+            <textarea id="authorized-key" rows="3" readonly spellcheck="false">{{ setup.authorized_key }}</textarea>
+            <button class="button" type="button" data-copy="authorized-key">Copy entry</button>
+            <span class="copy-status" role="status"></span>
+            {% endif %}
+          </div>
+          <div>
+            <h2>Verify the VM and test access</h2>
+            {% if setup.fingerprint %}
+            <p class="fingerprint"><code>{{ setup.fingerprint }}</code></p>
+            {% if not background %}<form method="post" action="{{ url_for('test_connector', connector_id=active.id) }}">
+              <input type="hidden" name="csrf" value="{{ session.csrf }}">
+              <button type="submit" class="button">Test connection</button>
+            </form>{% endif %}
+            {% elif host_candidates %}
+            <p>The VM presented these fingerprints. Compare with your team’s known fingerprint if one is available. Trusting a key pins it for future connections.</p>
+            <div class="host-candidates">
+              {% for candidate in host_candidates %}
+              <form class="host-candidate" method="post" action="{{ url_for('trust_connector_host', connector_id=active.id) }}">
+                <input type="hidden" name="csrf" value="{{ session.csrf }}">
+                <input type="hidden" name="host_key_offer" value="{{ candidate.offer }}">
+                <strong>{{ candidate.algorithm }}</strong>
+                <code>{{ candidate.fingerprint }}</code>
+                <button type="submit" class="button">Trust host and test connection</button>
+              </form>
+              {% endfor %}
+            </div>
+            {% else %}
+            <p>DevOperator can read the VM’s SSH fingerprint. It sends the saved SSH credential only after you confirm the host key.</p>
+            {% if host_discovery_error %}<p class="error-message" role="alert">{{ host_discovery_error }}</p>{% endif %}
+            <form method="post" action="{{ url_for('discover_connector_host', connector_id=active.id) }}">
+              <input type="hidden" name="csrf" value="{{ session.csrf }}">
+              <button type="submit" class="button">Read SSH fingerprint</button>
+            </form>
+            {% endif %}
+          </div>
+        </div>
+      </details>
+      {% endif %}
+
+      {% if inventory.error and inventory.checked_at %}
+      <p class="inventory-notice" role="status">Showing the last successful inventory. {{ inventory.error }}</p>
+      {% elif metadata and not metadata.enabled and inventory.checked_at %}
+      <p class="inventory-notice" role="status">This connector is disabled. Showing the last successful inventory.</p>
+      {% elif inventory.stale %}
+      <p class="inventory-notice" role="status">Inventory is stale. The worker has not published a recent successful check.</p>
+      {% endif %}
+      {% if (inventory.error or inventory.mode == 'unconfigured') and not inventory.checked_at %}
+        <section class="empty" aria-label="Inventory status">
+          {% if metadata and not metadata.enabled %}<h2>Connector disabled</h2><p>Enable this connector before testing or collecting inventory.</p>
+          {% elif inventory.job_pending %}<h2>Waiting for inventory</h2><p>The worker is checking this connector.</p>
+          {% elif inventory.error %}<h2>Couldn’t collect inventory</h2><p>{{ inventory.error }}</p>
+          {% elif provider and provider.key == 'airflow' %}<h2>Waiting for a successful connection test</h2><p>Test the Airflow endpoint to collect DAG inventory.</p>
+          {% elif setup %}<h2>Waiting for a successful connection test</h2><p>Complete SSH setup above to see containers from this VM.</p>
+          {% elif inventory.target %}<h2>SSH alias unavailable</h2><p>Approve this alias in <code>DEVOPERATOR_SSH_TARGETS</code> or edit the connector to select another alias.</p>
+          {% elif active %}<h2>Enter the VM connection details</h2><p>Edit this connector to enter its hostname or IP and SSH username.</p>
+          {% else %}<h2>Connect a Docker VM</h2><p>Add a connector using the VM hostname or IP and SSH username.</p>{% endif %}
+        </section>
+      {% elif provider and provider.key == 'airflow' %}
+        <section class="inventory history" aria-labelledby="dags-heading">
+          <div class="table-heading"><div><h2 id="dags-heading">DAGs</h2><p>{{ inventory.dags|length }} shown</p></div></div>
+          <div class="table-scroll" tabindex="0" aria-label="Airflow DAGs">
+            <table><thead><tr><th scope="col">DAG</th><th scope="col">State</th><th scope="col">Owners</th></tr></thead><tbody>
+            {% for dag in inventory.dags %}
+            <tr><th scope="row">{{ dag.name }}<span class="container-id">{{ dag.id }}</span></th><td>{{ dag.state|capitalize }}</td><td>{{ dag.owners|join(', ') or '—' }}</td></tr>
+            {% endfor %}
+            </tbody></table>
+          </div>
+          {% if not inventory.dags %}<p class="no-containers">No DAGs were returned for this account.</p>{% endif %}
+        </section>
+      {% else %}
+        <section class="stats" aria-label="Container summary">
+          <article><span><i class="dot"></i>Total containers</span><strong>{{ inventory.containers|length }}</strong></article>
+          <article><span><i class="dot green"></i>Running</span><strong>{{ counts.running }}</strong></article>
+          <article><span><i class="dot amber"></i>Needs attention</span><strong>{{ counts.attention }}</strong></article>
+          <article><span><i class="dot"></i>Stopped</span><strong>{{ counts.stopped }}</strong></article>
+        </section>
+        <section class="inventory" aria-labelledby="containers-heading">
+          <div class="table-heading">
+            <div><h2 id="containers-heading">Containers</h2><p id="container-count">{{ inventory.containers|length }} shown</p></div>
+            <div class="filters">
+              <input type="search" id="container-search" aria-label="Search containers" placeholder="Search containers">
+              <select id="container-filter" aria-label="Filter by state">
+                <option value="all">All states</option>
+                <option value="running">Running</option>
+                <option value="attention">Needs attention</option>
+                <option value="stopped">Stopped</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-scroll" tabindex="0" aria-label="Docker containers">
+            <table>
+              <thead><tr><th scope="col">Container</th><th scope="col">Image</th><th scope="col">State</th><th scope="col">Health</th><th scope="col">Ports</th></tr></thead>
+              <tbody>
+              {% for row in inventory.containers %}
+                <tr data-container-row data-state="{{ row.state }}" data-health="{{ row.health or '' }}" data-search="{{ row.name }} {{ row.id }} {{ row.image }}">
+                  <th scope="row"><strong>{{ row.name }}</strong><span class="container-id">{{ row.id }}</span></th>
+                  <td><code>{{ row.image }}</code></td>
+                  <td><span class="pill {{ 'success' if row.state == 'running' else 'neutral' }}" title="{{ row.status }}">{{ row.state|capitalize }}</span></td>
+                  <td>{% if row.health %}<span class="health {{ 'health-warning' if row.health != 'healthy' else '' }}"><span class="dot {{ 'green' if row.health == 'healthy' else 'amber' }}"></span>{{ row.health|capitalize }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+                  <td><code>{{ row.ports or '—' }}</code></td>
+                </tr>
+              {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <p id="no-containers" class="no-containers" {% if inventory.containers %}hidden{% endif %}>{{ 'No containers match your filters.' if inventory.containers else 'This VM has no containers.' }}</p>
+        </section>
+      {% endif %}
+      {% if can_investigate or investigation %}
+      <section class="setup-card history" aria-labelledby="investigation-heading">
+        <h2 id="investigation-heading">Read-only investigation</h2>
+        {% if investigation %}
+        <p role="status" {% if investigation.status in ['queued', 'running'] %}data-connector-pending="{{ url_for('dashboard', connector_id=active.id) }}"{% endif %}>{{ investigation.status|capitalize }}</p>
+        {% if investigation.summary %}<div class="investigation-summary">{{ investigation.summary }}</div>{% endif %}
+        {% if investigation.error %}<p class="error-message" role="alert">{{ investigation.error }}</p>{% endif %}
+        {% endif %}
+        {% if can_investigate and inventory.checked_at and not inventory.error and not inventory.stale %}
+        <form method="post" action="{{ url_for('investigate_connector', connector_id=active.id) }}">
+          <input type="hidden" name="csrf" value="{{ session.csrf }}">
+          <button class="button" type="submit" {% if investigation and investigation.status in ['queued', 'running'] %}disabled{% endif %}>Analyze inventory</button>
+        </form>
+        {% endif %}
+      </section>
+      {% endif %}
+      {% if recovery_target or recovery_actions %}
+      <section class="setup-card history" aria-labelledby="recovery-heading">
+        <h2 id="recovery-heading">Staging recovery</h2>
+        {% if recovery_target and can_test %}
+        <p>Restart {{ recovery_target.project }} / {{ recovery_target.service }} using job version {{ recovery_target.job_version }}.</p>
+        <form method="post" action="{{ url_for('request_recovery', connector_id=active.id) }}">
+          <input type="hidden" name="csrf" value="{{ session.csrf }}">
+          <button class="button" type="submit">Request staging restart</button>
+        </form>
+        {% endif %}
+        {% for action in recovery_actions %}
+        <article class="recovery-action">
+          <strong>{{ action.target.project }} / {{ action.target.service }}</strong>
+          <span class="pill neutral" {% if action.state in ['queued', 'dispatching', 'running', 'verifying'] %}data-connector-pending="{{ url_for('dashboard', connector_id=active.id) }}"{% endif %}>{{ action.state|replace('_', ' ')|capitalize }}</span>
+          <p>{{ action.detail }}{% if action.execution_id %} Rundeck execution {{ action.execution_id }}.{% endif %}</p>
+          {% if can_approve and action.state == 'awaiting_approval' and action.requested_by != viewer_id %}
+          <div class="connector-links">
+          {% for decision in ('approve', 'reject') %}
+          <form method="post" action="{{ url_for('decide_recovery', connector_id=active.id, action_id=action.id, decision=decision) }}">
+            <input type="hidden" name="csrf" value="{{ session.csrf }}">
+            <button class="button" type="submit">{{ decision|capitalize }} restart</button>
+          </form>
+          {% endfor %}
+          </div>
+          {% endif %}
+        </article>
+        {% endfor %}
+      </section>
+      {% endif %}
+      {% if history %}
+      <details class="setup-card history">
+        <summary>Connector activity</summary>
+        <ul>{% for event in history %}<li>{{ event.event|replace('_', ' ')|capitalize }} · {{ event.details.display_name or event.actor }} · <time datetime="{{ event.recorded_at }}">{{ event.recorded_at[:19]|replace('T', ' ') }} UTC</time></li>{% endfor %}</ul>
+      </details>
+      {% endif %}
+    </div>
+  </main>
+</div>
+{% endblock %}

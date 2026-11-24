@@ -1,0 +1,97 @@
+{% extends 'base.html' %}
+{% block title %}{{ 'Edit' if connector_id else 'Add' }} connector · DevOperator{% endblock %}
+{% block body %}
+<main class="connector-page">
+  <a href="{{ url_for('dashboard', connector_id=connector_id) }}" class="back-link">← Back to inventory</a>
+  <section class="connector-card" aria-labelledby="form-title">
+    <h1 id="form-title">{{ 'Edit' if connector_id else 'Add' }} connector</h1>
+    {% if error %}<p class="error-message" role="alert">{{ error }}</p>{% endif %}
+    <form method="post" action="{{ url_for('connector_form', connector_id=connector_id, _method='POST') }}">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <label for="name">Connector name</label>
+      <input id="name" name="name" value="{{ name }}" maxlength="80" placeholder="e.g. Staging Docker" required>
+      <label for="kind">Connector type</label>
+      <select id="kind" name="kind" {% if connector_id %}disabled{% endif %}>
+        {% for key, type in connector_types.items() %}
+        <option value="{{ key }}" {% if key == attributes.kind %}selected{% endif %}>{{ type.label }}</option>
+        {% endfor %}
+      </select>
+      <div class="connector-fields">
+        <div><label for="owner">Owner</label><input id="owner" name="owner" value="{{ attributes.owner }}" maxlength="80"></div>
+        <div><label for="team">Team</label><input id="team" name="team" value="{{ attributes.team }}" maxlength="80"></div>
+        <div><label for="environment">Environment</label><select id="environment" name="environment">
+          {% for environment in ['development', 'staging', 'production'] %}
+          <option value="{{ environment }}" {% if environment == attributes.environment %}selected{% endif %}>{{ environment|capitalize }}</option>
+          {% endfor %}
+        </select></div>
+        <div><label for="enabled">Connector status</label><select id="enabled" name="enabled">
+          <option value="1" {% if attributes.enabled %}selected{% endif %}>Enabled</option>
+          <option value="0" {% if not attributes.enabled %}selected{% endif %}>Disabled</option>
+        </select></div>
+      </div>
+      <fieldset class="provider-fields" data-provider="docker_ssh">
+      <legend>Docker VM access</legend>
+      <div class="ssh-address">
+        <div>
+          <label for="host">VM hostname or IP</label>
+          <input id="host" name="host" value="{{ fields.get('host', '') }}" placeholder="vm.example.net" autocomplete="off" maxlength="253">
+        </div>
+        <div>
+          <label for="port">SSH port</label>
+          <input id="port" name="port" type="number" value="{{ fields.get('port') or 22 }}" min="1" max="65535">
+        </div>
+      </div>
+      <label for="ssh-user">SSH username</label>
+      <input id="ssh-user" name="username" value="{{ fields.get('username', '') }}" autocomplete="off" maxlength="64">
+      <label for="auth-method">SSH authentication</label>
+      <select id="auth-method" name="auth_method">
+        <option value="key" {% if fields.get('auth_method') != 'password' %}selected{% endif %}>DevOperator-generated key</option>
+        <option value="password" {% if fields.get('auth_method') == 'password' %}selected{% endif %}>SSH password</option>
+      </select>
+      <div class="password-field" id="password-field">
+        <label for="ssh-password">SSH password</label>
+        <input id="ssh-password" name="password" type="password" autocomplete="new-password" maxlength="512" aria-describedby="password-help">
+        <p id="password-help">{% if saved_password %}Leave blank to keep the saved password for this host and username.{% else %}Used only with SSH password authentication. DevOperator stores it encrypted.{% endif %}</p>
+      </div>
+      <details {% if fields.get('fingerprint') %}open{% endif %}>
+        <summary>Use a known fingerprint (optional)</summary>
+        <label for="fingerprint">SSH host fingerprint</label>
+        <input id="fingerprint" name="fingerprint" value="{{ fields.get('fingerprint', '') }}" placeholder="SHA256:…" aria-describedby="fingerprint-help" maxlength="50">
+        <p id="fingerprint-help">Leave this blank to read the fingerprint from the VM after saving. If a VM owner confirms a host key change, clear the old fingerprint and save to read the new one.</p>
+      </details>
+      {% if target or aliases %}
+      <details>
+        <summary>Existing SSH alias</summary>
+        <label for="target">Legacy SSH host alias</label>
+        <select id="target" name="target">
+          <option value="">None</option>
+          {% if target and target not in aliases and connector_id %}
+          <option value="{{ target }}" selected>{{ target }} (unavailable)</option>
+          {% endif %}
+          {% for alias in aliases %}
+          <option value="{{ alias }}" {% if target == alias %}selected{% endif %}>{{ alias }}</option>
+          {% endfor %}
+        </select>
+      </details>
+      {% endif %}
+      </fieldset>
+      <fieldset class="provider-fields" data-provider="airflow">
+        <legend>Airflow access</legend>
+        <label for="endpoint">Airflow HTTPS endpoint</label>
+        <input id="endpoint" name="endpoint" type="url" autocomplete="off" value="{{ endpoint }}">
+        <label for="api-token">Airflow API token</label>
+        <input id="api-token" name="api_token" type="password" autocomplete="new-password" maxlength="2048">
+        {% if saved_token %}<p>Leave blank to keep the saved token for this endpoint.</p>{% endif %}
+      </fieldset>
+      <details {% if telemetry.logs_url or telemetry.metrics_url %}open{% endif %}>
+        <summary>Observability links</summary>
+        <label for="logs-url">Logs URL</label>
+        <input type="url" id="logs-url" name="logs_url" maxlength="1000" value="{{ telemetry.logs_url }}">
+        <label for="metrics-url">Metrics URL</label>
+        <input type="url" id="metrics-url" name="metrics_url" maxlength="1000" value="{{ telemetry.metrics_url }}">
+      </details>
+      <button class="primary" type="submit">Save connector</button>
+    </form>
+  </section>
+</main>
+{% endblock %}

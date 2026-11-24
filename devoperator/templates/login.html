@@ -1,0 +1,38 @@
+{% extends 'base.html' %}
+{% block title %}Sign in · DevOperator{% endblock %}
+{% block body %}
+<main class="login">
+  <section class="login-intro">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">›_</span>DevOperator</div>
+    <div class="login-summary">
+      <h1>Know what’s running.</h1>
+      <p>View Docker container state, health checks, and connection status from one console.</p>
+    </div>
+    <div class="login-terminal" aria-hidden="true">
+      <div class="terminal-top"><i></i><i></i><i></i><span>docker inventory</span></div>
+      <div class="terminal-row"><span class="dot green"></span><span>storefront-web</span><span>healthy</span></div>
+      <div class="terminal-row"><span class="dot green"></span><span>orders-api</span><span>healthy</span></div>
+      <div class="terminal-row"><span class="dot amber"></span><span>checkout-worker</span><span>unhealthy</span></div>
+    </div>
+  </section>
+  <section class="login-panel">
+    <div class="login-card">
+      <h2>Sign in</h2>
+      {% if sso %}
+      <a class="primary" href="{{ url_for('identity.login') }}">Sign in with your organization <span aria-hidden="true">→</span></a>
+      {% else %}
+      <p>Enter your operator credentials.</p>
+      {% if error %}<div class="error-message" role="alert">{{ error }}</div>{% endif %}
+      <form method="post">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" required autofocus>
+        <label for="password">Passphrase</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button class="primary" type="submit">Sign in <span aria-hidden="true">→</span></button>
+      </form>
+      {% endif %}
+    </div>
+  </section>
+</main>
+{% endblock %}

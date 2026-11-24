@@ -1,0 +1,8 @@
+**
+!requirements.txt
+!devoperator/
+!devoperator/**
+!docker/
+!docker/app-entrypoint.sh
+**/__pycache__/
+**/*.pyc

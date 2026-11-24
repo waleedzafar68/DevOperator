@@ -1,0 +1,136 @@
+name: devoperator
+
+x-app-environment: &app-environment
+  DEVOPERATOR_DB_HOST: db
+  DEVOPERATOR_DB_PASSWORD: ${DEVOPERATOR_DB_PASSWORD:-}
+  DEVOPERATOR_USER: ${DEVOPERATOR_USER:-operator}
+  DEVOPERATOR_PASSWORD_HASH: ${DEVOPERATOR_PASSWORD_HASH:-}
+  DEVOPERATOR_SSH_TARGETS: ${DEVOPERATOR_SSH_TARGETS:-}
+  DEVOPERATOR_CONNECTOR_KEY_FILE: /home/devoperator/keys/master.key
+  DEVOPERATOR_BACKGROUND: "1"
+  DEVOPERATOR_COLLECTION_INTERVAL: ${DEVOPERATOR_COLLECTION_INTERVAL:-60}
+  DEVOPERATOR_AIRFLOW_ORIGINS: ${DEVOPERATOR_AIRFLOW_ORIGINS:-}
+  DEVOPERATOR_ALLOWED_SSH_NETWORKS: ${DEVOPERATOR_ALLOWED_SSH_NETWORKS-__local_default__}
+  DEVOPERATOR_SECRET_KEY: ${DEVOPERATOR_SECRET_KEY:-}
+  DEVOPERATOR_PUBLIC_HOSTS: ${DEVOPERATOR_PUBLIC_HOSTS:-127.0.0.1,localhost}
+  DEVOPERATOR_SECURE_COOKIES: ${DEVOPERATOR_SECURE_COOKIES:-0}
+  DEVOPERATOR_OIDC_METADATA_URL: ${DEVOPERATOR_OIDC_METADATA_URL:-}
+  DEVOPERATOR_OIDC_CLIENT_ID: ${DEVOPERATOR_OIDC_CLIENT_ID:-}
+  DEVOPERATOR_OIDC_CLIENT_SECRET: ${DEVOPERATOR_OIDC_CLIENT_SECRET:-}
+  DEVOPERATOR_OIDC_REDIRECT_URI: ${DEVOPERATOR_OIDC_REDIRECT_URI:-}
+  DEVOPERATOR_OIDC_GROUP_ROLES: ${DEVOPERATOR_OIDC_GROUP_ROLES:-}
+  DEVOPERATOR_OIDC_GROUPS_CLAIM: ${DEVOPERATOR_OIDC_GROUPS_CLAIM:-groups}
+  DEVOPERATOR_OIDC_SCOPE: ${DEVOPERATOR_OIDC_SCOPE:-openid profile email}
+  DEVOPERATOR_RECOVERY_TARGETS: ${DEVOPERATOR_RECOVERY_TARGETS:-}
+  DEVOPERATOR_RUNDECK_URL: ${DEVOPERATOR_RUNDECK_URL:-}
+  DEVOPERATOR_RUNDECK_TOKEN: ${DEVOPERATOR_RUNDECK_TOKEN:-}
+  DEVOPERATOR_HOLMES_URL: ${DEVOPERATOR_HOLMES_URL:-}
+  DEVOPERATOR_HOLMES_LOCAL: "1"
+  DEVOPERATOR_HOLMES_TOKEN: ${DEVOPERATOR_HOLMES_TOKEN:-}
+  DEVOPERATOR_HOLMES_ENV_AUTH: ${DEVOPERATOR_HOLMES_TOKEN:+1}
+  DEVOPERATOR_HOLMES_ALLOWED_ORIGINS: ${DEVOPERATOR_HOLMES_ALLOWED_ORIGINS:-}
+
+services:
+  db:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: devoperator
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      DEVOPERATOR_DB_PASSWORD: ${DEVOPERATOR_DB_PASSWORD:-}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/10-app-role.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "devoperator"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+      start_period: 10s
+    restart: unless-stopped
+
+  app:
+    build: .
+    image: devoperator-app:local
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *app-environment
+      DEVOPERATOR_RUNDECK_TOKEN: ""
+      DEVOPERATOR_HOLMES_TOKEN: ""
+    ports:
+      - "127.0.0.1:${DEVOPERATOR_PORT:-8080}:8080"
+    volumes: &connector-volumes
+      - connector-keys:/home/devoperator/keys
+      - type: bind
+        source: ${DEVOPERATOR_SSH_DIR:-./instance/ssh}
+        target: /ssh-config
+        read_only: true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/healthz', timeout=6).close()"
+      interval: 10s
+      timeout: 7s
+      retries: 5
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  worker:
+    image: devoperator-app:local
+    depends_on:
+      app:
+        condition: service_healthy
+    command: ["python", "-m", "devoperator", "--worker"]
+    environment:
+      <<: *app-environment
+      DEVOPERATOR_PASSWORD_HASH: ""
+      DEVOPERATOR_OIDC_CLIENT_SECRET: ""
+      DEVOPERATOR_SECRET_KEY: ""
+    volumes: *connector-volumes
+    networks: [default, holmes-backend]
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  holmes:
+    image: us-central1-docker.pkg.dev/genuine-flight-317411/devel/holmes:0.47.0
+    entrypoint: ["python", "-u", "server.py"]
+    env_file:
+      - path: ./instance/holmes.env
+        required: false
+    environment:
+      LOAD_CONFIG_FROM_ENV: "false"
+      ENABLED_BY_DEFAULT_TOOLSETS: ""
+      ENABLE_ADMIN_API: "false"
+      ENABLE_TELEMETRY: "false"
+      HOLMES_API_KEY: ""
+      HOLMES_TOOL_RESULT_STORAGE_ENABLED: "false"
+      MODEL_LIST_FILE_LOCATION: /etc/holmes/config/model_list.yaml
+      ROBUSTA_AI: "false"
+    volumes:
+      - ./docker/holmes-config.yaml:/root/.holmes/config.yaml:ro
+      - ./instance/holmes:/etc/holmes/config:ro
+    networks: [holmes-backend]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:5050/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  connector-keys:
+
+networks:
+  holmes-backend:

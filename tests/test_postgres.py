@@ -1,0 +1,74 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+
+from devoperator import create_app
+from devoperator.connectors import (
+    ConnectorRegistry, DuplicateConnectorName, PostgresConnectorRegistry, database_url,
+)
+from devoperator.managed_ssh import prepare_record
+
+
+@unittest.skipUnless(os.getenv('DEVOPERATOR_TEST_POSTGRES'), 'requires the Compose PostgreSQL service')
+class PostgresRegistryTests(unittest.TestCase):
+    def setUp(self):
+        source_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(source_directory.cleanup)
+        self.source = Path(source_directory.name) / 'connectors.sqlite3'
+        self.base_url = database_url()
+        self.schema = 'test_' + uuid4().hex
+        self.execute_schema('CREATE SCHEMA {}')
+        self.addCleanup(self.execute_schema, 'DROP SCHEMA {} CASCADE')
+        self.url = make_conninfo(self.base_url, options=f'-csearch_path={self.schema}')
+        self.registry = PostgresConnectorRegistry(self.url)
+
+    def execute_schema(self, statement):
+        with psycopg.connect(self.base_url) as db:
+            db.execute(sql.SQL(statement).format(sql.Identifier(self.schema)))
+
+    def test_registry_reopens_and_enforces_unique_names(self):
+        connector = self.registry.save('Noodleflow VM', 'noodleflow')
+        reopened = PostgresConnectorRegistry(self.url)
+        self.assertEqual(reopened.get(connector)['target'], 'noodleflow')
+        with self.assertRaises(DuplicateConnectorName):
+            reopened.save('noodleflow vm')
+        reopened.save('Noodleflow staging', 'staging', connector)
+        self.assertEqual(reopened.get(connector)['name'], 'Noodleflow staging')
+
+    def test_import_preserves_records_and_does_not_overwrite_existing_names(self):
+        source = ConnectorRegistry(self.source)
+        source.save('Noodleflow VM')
+        source.save('Other VM', 'other')
+        self.registry.save('Other VM', 'new-target')
+        self.assertEqual(self.registry.import_sqlite(self.source), (1, 1))
+        self.assertEqual(self.registry.import_sqlite(self.source), (0, 2))
+        records = {row['name']: row['target'] for row in self.registry.list()}
+        self.assertEqual(records, {'Noodleflow VM': None, 'Other VM': 'new-target'})
+
+    def test_app_health_checks_the_postgres_registry(self):
+        app = create_app({'TESTING': True, 'DATABASE_URL': self.url})
+        client = app.test_client()
+        self.assertEqual(client.get('/healthz').status_code, 200)
+        with psycopg.connect(self.url) as db:
+            db.execute('DROP TABLE managed_ssh')
+        self.assertEqual(client.get('/healthz').status_code, 503)
+
+    def test_managed_connector_preserves_identity_and_records_only_current_checks(self):
+        key_file = self.source.with_suffix('.key')
+        fields = {'host': 'example.net', 'port': 22, 'username': 'observer', 'fingerprint': ''}
+        connection = prepare_record(fields, None, key_file)
+        connector = self.registry.save('Managed VM', managed=connection)
+        previous = PostgresConnectorRegistry(self.url).managed(connector)
+        self.assertEqual(previous['public_key'], connection['public_key'])
+        self.assertNotIn('OPENSSH PRIVATE KEY', previous['private_key'])
+        self.assertTrue(self.registry.record_success(previous, 'host key', '2026-11-24T00:00:00+00:00'))
+        updated = prepare_record({**fields, 'host': 'other.example.net'}, previous, key_file)
+        self.registry.save('Managed VM', connector_id=connector, managed=updated)
+        self.assertFalse(self.registry.record_success(previous, 'old host key', '2026-11-24T00:01:00+00:00'))
+        self.assertIsNone(self.registry.managed(connector)['host_key'])

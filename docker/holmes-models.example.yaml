@@ -1,0 +1,23 @@
+# Copy only after adding the provider credentials to instance/holmes.env.
+# The top-level keys are the aliases shown by HolmesGPT's model discovery API.
+openai:
+  model: openai/gpt-4.1
+  api_key: "{{ env.OPENAI_API_KEY }}"
+
+# deepseek:
+#   model: deepseek/deepseek-chat
+#   api_key: "{{ env.DEEPSEEK_API_KEY }}"
+
+# Replace the model ID with one enabled for your account and region.
+# claude:
+#   model: anthropic/your-claude-model-id
+#   api_key: "{{ env.ANTHROPIC_API_KEY }}"
+#
+# bedrock:
+#   model: bedrock/your-enabled-model-or-inference-profile-id
+#   aws_region_name: "{{ env.AWS_DEFAULT_REGION }}"
+#
+# litellm:
+#   model: openai/your-gateway-model-alias
+#   api_base: "{{ env.LITELLM_API_BASE }}"
+#   api_key: "{{ env.LITELLM_API_KEY }}"
