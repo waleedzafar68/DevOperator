@@ -16,12 +16,14 @@ from flask import Flask, abort, g, jsonify, redirect, render_template, request, 
 from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash
 
-from .ai_settings import AISettings, PROVIDERS as AI_PROVIDERS
+from .ai_settings import AISettings, ENVIRONMENTS, PROVIDERS as AI_PROVIDERS
 from .connectors import ConnectorRegistry, DuplicateConnectorName, PostgresConnectorRegistry, database_url
 from .docker import DemoDocker, InventoryUnavailable, SshDocker
 from .identity import configure_identity
+from .findings import findings_html, workflow_steps
 from .investigation import (
-    BUNDLED_HOLMES_URL, MANAGED_DEEPSEEK, InvestigationStore, InvestigationUnavailable, log_container_names, run_next,
+    AI_DEFAULTS, BUNDLED_HOLMES_URL, FRESH_SECONDS, MANAGED_MODELS, InvestigationStore, InvestigationUnavailable, log_container_names, run_next,
+    log_line_limits, selected_inventory,
 )
 from .network import approved_ssh
 from .operations import ConnectorOperations
@@ -36,6 +38,8 @@ SESSION_SECONDS = 8 * 60 * 60
 
 def create_app(config=None):
     app = Flask(__name__)
+    app.jinja_env.filters['findings_html'] = findings_html
+    app.jinja_env.filters['workflow_steps'] = workflow_steps
     app.config.from_mapping(
         SECRET_KEY=os.getenv('DEVOPERATOR_SECRET_KEY') or secrets.token_hex(32),
         OPERATOR=os.getenv('DEVOPERATOR_USER', 'operator'),
@@ -104,16 +108,40 @@ def create_app(config=None):
     def model_aliases(policy):
         result, _ = ai_settings_store.test_status(policy['connection_revision'])
         aliases = set((result or {}).get('models', [])) | ({policy['model']} if policy['model'] else set())
-        if ai_settings_store.deepseek_available(policy):
-            aliases.add(MANAGED_DEEPSEEK)
-        elif ai_settings_store.managed_models:
-            aliases.discard(MANAGED_DEEPSEEK)
+        if ai_settings_store.managed_models and policy['endpoint'] == BUNDLED_HOLMES_URL:
+            aliases.difference_update(MANAGED_MODELS)
+            aliases.update(ai_settings_store.managed_aliases(policy))
         return sorted(aliases)
 
     def connector_ai_available(metadata, policy, workflow):
         return bool(app.config['BACKGROUND'] and metadata['kind'] == 'docker_ssh' and metadata['enabled']
                     and policy['enabled'] and policy['endpoint'] and not workflow['paused']
-                    and metadata['environment'] in policy['environments'])
+                    and (workflow.get('environment') or metadata['environment']) in policy['environments'])
+
+    def flow_rows(rows, workflow):
+        if workflow.get('project'):
+            return [row for row in rows if row.get('project') == workflow['project']]
+        assigned = set(workflow.get('excluded_projects', []))
+        return [row for row in rows if row.get('project') not in assigned]
+
+    def scoped_snapshot(connector_id, workflow):
+        saved = operations.snapshot(connector_id)
+        inventory = saved.get('inventory')
+        if inventory:
+            rows = flow_rows(inventory.get('containers', []), workflow)
+            saved = {**saved, 'inventory': {**inventory, 'containers': rows}}
+        return saved
+
+    def scope_current(connector_id, subject):
+        ids = subject.get('container_ids')
+        if ids is None:
+            return True
+        try:
+            workflow = investigations.settings(connector_id, subject.get('flow_id', 'default'))
+            selected_inventory(scoped_snapshot(connector_id, workflow), ids, datetime.now(timezone.utc).timestamp())
+        except ValueError:
+            return False
+        return True
 
     def workflow_revision(policy, workflow):
         return f"{policy['revision']}:{workflow['revision']}"
@@ -121,17 +149,28 @@ def create_app(config=None):
     def log_destination(policy, model):
         effective_model = model or policy['model']
         destination = f"{policy['connection_revision']}:{policy['provider']}:{effective_model}"
-        if effective_model == MANAGED_DEEPSEEK:
-            destination += f":{policy['deepseek']['revision']}"
+        if effective_model in MANAGED_MODELS and policy['endpoint'] == BUNDLED_HOLMES_URL:
+            destination += f":{policy['connections'][MANAGED_MODELS[effective_model]]['revision']}"
         return hashlib.sha256(destination.encode()).hexdigest()
 
     def log_capable(policy, connection):
         return bool(ai_settings_store.allow_bundled and policy['endpoint'] == BUNDLED_HOLMES_URL
                     and connection and connection['host_key'] and connection['auth_method'] == 'password')
 
-    def prepare_investigation(connector_id):
+    def approved_log_names(policy, connection, workflow, snapshot, destination):
+        if ((workflow['model'] or policy['model']) and log_capable(policy, connection)
+                and connection['revision'] == workflow['log_connection']
+                and destination == workflow['log_destination']):
+            selectable = set(log_container_names(snapshot))
+            return [name for name in workflow['log_containers'] if name in selectable]
+        return []
+
+    def prepare_investigation(connector_id, flow_id='default'):
         policy = ai_settings_store.load()
-        workflow = investigations.settings(connector_id)
+        try:
+            workflow = investigations.settings(connector_id, flow_id)
+        except ValueError:
+            return None, None
         metadata = operations.metadata(connector_id)
         revision = workflow_revision(policy, workflow)
         if connector_ai_available(metadata, policy, workflow):
@@ -152,8 +191,34 @@ def create_app(config=None):
         if investigations:
             policy = ai_settings_store.load()
             worked = ai_settings_store.run_test(policy) or worked
+            if policy['enabled'] and policy['auto_environments']:
+                for connector in registry.list():
+                    connector_id = connector['id']
+                    metadata = operations.metadata(connector_id)
+                    for workflow in investigations.flows(connector_id):
+                        environment = workflow.get('environment') or metadata['environment']
+                        if (environment not in policy['auto_environments']
+                                or not connector_ai_available(metadata, policy, workflow)):
+                            continue
+                        model = workflow['model'] or policy['model']
+                        if model and model not in model_aliases(policy):
+                            continue
+                        snapshot = scoped_snapshot(connector_id, workflow)
+                        destination = log_destination(policy, workflow['model'])
+                        approved = []
+                        if environment in policy['auto_log_environments']:
+                            approved = approved_log_names(policy, registry.managed(connector_id), workflow,
+                                                          snapshot, destination)
+                        try:
+                            scheduled = investigations.observe_unhealthy(
+                                connector_id, metadata['revision'], workflow,
+                                snapshot, workflow_revision(policy, workflow), approved, destination,
+                            )
+                        except ValueError:
+                            continue
+                        worked = bool(scheduled) or worked
             worked = run_next(
-                investigations, None, revision_for, prepare=prepare_investigation,
+                investigations, None, revision_for, prepare=prepare_investigation, scope_current=scope_current,
                 collect=lambda job, scope: collect_docker_evidence(registry, job, scope, key_path, networks),
             ) or worked
         return worked
@@ -200,10 +265,42 @@ def create_app(config=None):
     def allowed(permission, metadata):
         return not identity or principal().allows(permission, metadata['team'], metadata['environment'])
 
+    def flow_allowed(permission, metadata, workflow):
+        return allowed(permission, metadata) and allowed(permission, {
+            **metadata, 'environment': workflow.get('environment') or metadata['environment'],
+        })
+
+    def request_flow(connector_id, metadata, permission, *, optional=False):
+        flow_id = request.form.get('flow_id', request.args.get('flow_id'))
+        if flow_id is None:
+            visible = [flow for flow in investigations.flows(connector_id) if flow_allowed(permission, metadata, flow)]
+            if visible:
+                return visible[0]
+            if metadata['kind'] == 'airflow':
+                return dict(AI_DEFAULTS)
+            if optional:
+                return None
+            if request.endpoint == 'connector_ai' and permission == 'admin':
+                flow_id = 'new'
+            else:
+                abort(404)
+        if flow_id == 'default' and metadata['kind'] == 'airflow' and not investigations.flows(connector_id):
+            return dict(AI_DEFAULTS)
+        if flow_id == 'new' and permission == 'admin' and metadata['kind'] == 'docker_ssh':
+            return {**AI_DEFAULTS, 'flow_id': 'new', 'name': '', 'project': '',
+                    'environment': metadata['environment'], 'per_container_lines': 100}
+        try:
+            workflow = investigations.settings(connector_id, flow_id)
+        except ValueError:
+            abort(404)
+        if not flow_allowed(permission, metadata, workflow):
+            abort(404)
+        return workflow
+
     def can_manage_ai():
         return bool(ai_settings_store and (not identity or principal().allows('admin', '*', '*')))
 
-    def render_ai_settings(page, error=None, status=200):
+    def render_ai_settings(page, error=None, status=200, *, provider_notice=None, opened_provider=None):
         settings = ai_settings_store.load()
         test_result, test_pending = ai_settings_store.test_status(settings['connection_revision'])
         safe = {key: settings[key] for key in ('enabled', 'model', 'provider', 'environments',
@@ -211,9 +308,12 @@ def create_app(config=None):
         return render_template(
             'ai_settings.html', page=page, settings=safe, providers=AI_PROVIDERS,
             test_result=test_result, test_pending=test_pending, error=error,
-            notice='Settings saved.' if request.args.get('saved') == '1' else None,
-            deepseek=settings['deepseek'], managed_alias=MANAGED_DEEPSEEK,
-            can_edit_deepseek=ai_settings_store.managed_models and settings['endpoint'] == BUNDLED_HOLMES_URL,
+            notice=provider_notice or ('Settings saved.' if request.args.get('saved') == '1' else None),
+            opened_provider=opened_provider or request.args.get('provider_panel'),
+            provider_connections=settings['connections'],
+            managed_aliases=sorted(ai_settings_store.managed_aliases(settings)),
+            managed_model_providers=MANAGED_MODELS,
+            can_edit_models=ai_settings_store.managed_models and settings['endpoint'] == BUNDLED_HOLMES_URL,
         ), status
 
     @app.route('/settings/ai', methods=['GET', 'POST'])
@@ -229,29 +329,46 @@ def create_app(config=None):
                     enabled=request.form.get('enabled') == '1', model=request.form.get('model', '').strip(),
                     provider=request.form.get('provider', 'holmes_default'),
                     environments=request.form.getlist('environments'),
+                    auto_environments=request.form.getlist('auto_environments'),
+                    auto_log_environments=request.form.getlist('auto_log_environments'),
                 )
             except ValueError as error:
                 return render_ai_settings('ai', str(error), 400)
             return redirect(url_for('ai_settings', saved=1), code=303)
         return render_ai_settings('ai')
 
-    @app.post('/settings/ai/deepseek')
-    def save_deepseek_settings():
+    @app.post('/settings/ai/<provider>')
+    def save_provider_settings(provider):
         if not authorized():
             return redirect(url_for('login'))
         if not can_manage_ai():
             abort(403)
         require_csrf()
+        if provider not in ai_settings_store.load()['connections']:
+            abort(404)
         try:
-            ai_settings_store.save_deepseek(
-                request.form.get('endpoint', ''), request.form.get('model', '').strip(),
-                request.form.get('api_key', '').strip(), request.form.get('remove_key') == '1',
+            if request.form.get('intent') == 'default':
+                ai_settings_store.use_provider_as_default(provider, request.form.get('revision', ''))
+                return redirect(url_for('ai_settings', provider_panel=provider, _anchor=f'{provider}-provider'), code=303)
+            if request.form.get('intent') == 'test':
+                from .model_gateway import test_provider
+                config = test_provider(ai_settings_store, provider)
+                label = AI_PROVIDERS[provider]['label']
+                notice = (f"{label} connection verified with {config['model']}." if config['model']
+                          else f"{label} connection verified.")
+                return render_ai_settings('ai', provider_notice=notice,
+                                          opened_provider=provider)
+            ai_settings_store.save_provider(
+                provider, endpoint=request.form.get('endpoint', '').strip(),
+                model=request.form.get('model', '').strip(), key=request.form.get('api_key', '').strip(),
+                remove_key=request.form.get('remove_key') == '1', region=request.form.get('region', '').strip(),
+                workspace=request.form.get('workspace', '').strip(),
             )
-        except ValueError as error:
-            return render_ai_settings('ai', str(error), 400)
+        except (ValueError, InvestigationUnavailable) as error:
+            return render_ai_settings('ai', str(error), 400, opened_provider=provider)
         except OSError:
-            return render_ai_settings('ai', 'Could not store the DeepSeek API key.', 503)
-        return redirect(url_for('ai_settings', saved=1, _anchor='deepseek-provider'), code=303)
+            return render_ai_settings('ai', 'Could not store the provider API key.', 503, opened_provider=provider)
+        return redirect(url_for('ai_settings', saved=1, provider_panel=provider, _anchor=f'{provider}-provider'), code=303)
 
     @app.route('/settings/holmes', methods=['GET', 'POST'])
     def holmes_settings():
@@ -316,9 +433,12 @@ def create_app(config=None):
             if managed:
                 target = f"{managed['username']}@{managed['host']}:{managed['port']}"
             last_success = saved['last_success']
-            stale = last_success and (
+            freshness_limit = app.config['COLLECTION_INTERVAL'] * 2
+            if metadata['kind'] == 'docker_ssh':
+                freshness_limit = min(freshness_limit, FRESH_SECONDS)
+            stale = last_success and not -5 <= (
                 datetime.now(timezone.utc) - datetime.fromisoformat(last_success)
-            ).total_seconds() > app.config['COLLECTION_INTERVAL'] * 2
+            ).total_seconds() < freshness_limit
             return {
                 'mode': 'live' if saved['last_success'] or saved['error'] else 'unconfigured',
                 'target': target, 'containers': contents.get('containers', []), 'dags': contents.get('dags', []),
@@ -455,9 +575,17 @@ def create_app(config=None):
         metadata = operations.metadata(record['id']) if record else None
         target = recovery_target_for(record['id']) if record else None
         can_operate = record and allowed('operate', metadata)
-        investigation = investigations.latest(record['id'], metadata['revision']) if can_operate and investigations else None
         ai_policy = ai_settings_store.load() if record and ai_settings_store else None
-        workflow = investigations.settings(record['id']) if record and investigations else None
+        workflow = request_flow(record['id'], metadata, 'view', optional=True) if record and investigations else None
+        flows = investigations.flows(record['id']) if workflow else []
+        if record and investigations and not workflow and investigations.flows(record['id']):
+            inventory = {**inventory, 'containers': []}
+        if workflow:
+            inventory = {**inventory, 'containers': flow_rows(inventory['containers'], workflow)}
+            can_operate = flow_allowed('operate', metadata, workflow)
+        history = investigations.history(record['id'], metadata['revision'], workflow['flow_id']) if can_operate and workflow else []
+        history = [run for run in history if flow_allowed('operate', metadata, {'environment': run.get('flow_environment')})]
+        investigation = investigations.get(record['id'], metadata['revision'], history[0]['id']) if history else None
         rows = inventory['containers']
         counts = {
             'running': sum(row['state'] == 'running' for row in rows),
@@ -473,6 +601,24 @@ def create_app(config=None):
                 'using_password': using_password,
                 'verified': bool(connection['host_key']) or bool(inventory['checked_at']),
             }
+        overview = None
+        if metadata and metadata['kind'] == 'docker_ssh' and ai_policy and workflow:
+            alias = workflow['model'] or ai_policy['model']
+            model_provider = MANAGED_MODELS.get(alias) if ai_policy['endpoint'] == BUNDLED_HOLMES_URL else None
+            model = ai_policy['connections'][model_provider]['model'] if model_provider else alias
+            scoped_logs = workflow['log_containers'] if (
+                alias and log_capable(ai_policy, connection)
+                and workflow['log_destination'] == log_destination(ai_policy, alias)
+                and workflow['log_connection'] == connection['revision']
+            ) else []
+            overview = {
+                'model': model or alias or 'HolmesGPT default',
+                'inherited': not workflow['model'], 'log_count': len(scoped_logs),
+                'model_available': not alias or alias in model_aliases(ai_policy),
+                'global_paused': not ai_policy['enabled'],
+                'environment_allowed': (workflow.get('environment') or metadata['environment']) in ai_policy['environments'],
+                'has_endpoint': bool(ai_policy['endpoint']),
+            }
         return render_template(
             'dashboard.html', inventory=inventory, counts=counts,
             operator=principal().display_name if identity else app.config['OPERATOR'],
@@ -481,6 +627,8 @@ def create_app(config=None):
             if metadata else None,
             provider=CONNECTOR_TYPES[metadata['kind']] if metadata else None,
             can_edit=record and allowed('admin', metadata),
+            can_edit_flow=bool(workflow and flow_allowed('admin', metadata, workflow)),
+            editable_flow_ids={flow['flow_id'] for flow in flows if flow_allowed('admin', metadata, flow)},
             can_test=record and allowed('operate', metadata),
             can_create=not identity or principal().can_create,
             history=operations.history(record['id']) if record else [],
@@ -489,9 +637,11 @@ def create_app(config=None):
             recovery_actions=recovery.list(record['id']) if record and recovery else [],
             can_approve=bool(target and allowed('approve', metadata)),
             viewer_id=actor(), investigation=investigation,
+            investigation_history=history,
             can_manage_ai=can_manage_ai(),
-            can_investigate=bool(can_operate and ai_policy and connector_ai_available(metadata, ai_policy, workflow)),
-            ai_workflow=workflow,
+            can_investigate=bool(workflow and can_operate and ai_policy and connector_ai_available(metadata, ai_policy, workflow)),
+            ai_workflow=workflow, workflow=workflow, ai_overview=overview,
+            flows=[flow for flow in flows if flow_allowed('view', metadata, flow)],
             host_candidates=host_candidates, host_discovery_error=host_discovery_error,
         )
 
@@ -523,34 +673,91 @@ def create_app(config=None):
         queued = operations.enqueue(record['id'])
         if queued:
             audit(record['id'], event)
-        return redirect(url_for('dashboard', connector_id=record['id']), code=303)
+        return redirect(url_for('dashboard', connector_id=record['id'], flow_id=request.args.get('flow_id')), code=303)
+
+    @app.post('/connectors/<int:connector_id>/investigate/preview')
+    def investigation_preview(connector_id):
+        return investigation_request(connector_id, confirm=False)
 
     @app.post('/connectors/<int:connector_id>/investigate')
     def investigate_connector(connector_id):
+        return investigation_request(connector_id, confirm=True)
+
+    def investigation_request(connector_id, confirm):
         if not authorized():
             return redirect(url_for('login'))
         require_csrf()
-        active_connector(connector_id, 'operate')
+        record = active_connector(connector_id, 'operate')
         metadata = operations.metadata(connector_id)
         if not allowed('operate', metadata):
             abort(404)
         if not investigations or not app.config['BACKGROUND'] or not metadata['enabled'] or metadata['kind'] != 'docker_ssh':
             abort(404)
         policy = ai_settings_store.load()
-        workflow = investigations.settings(connector_id)
+        workflow = request_flow(connector_id, metadata, 'operate')
         if not connector_ai_available(metadata, policy, workflow):
             abort(409, description='AI investigations are paused or unavailable for this environment.')
         effective_model = workflow['model'] or policy['model']
         if effective_model and effective_model not in model_aliases(policy):
             abort(409, description='Review the saved connector model in AI workflow settings.')
+        if confirm and 'preview' not in request.form:
+            if 'container_id' in request.form or workflow['project'] or workflow['flow_id'] != 'default':
+                abort(409, description='Review a fresh investigation preview before confirming selected containers.')
+            try:
+                investigations.enqueue(connector_id, metadata['revision'], actor(), scoped_snapshot(connector_id, workflow),
+                                       ai_revision=workflow_revision(policy, workflow), settings=workflow,
+                                       log_destination=log_destination(policy, workflow['model']), check_metadata=True)
+            except ValueError as error:
+                abort(409, description=str(error))
+            audit(connector_id, 'investigation_requested')
+            return redirect(url_for('dashboard', connector_id=connector_id), code=303)
+        signer = URLSafeTimedSerializer(app.secret_key, salt='investigation-preview-v1')
+        if confirm:
+            try:
+                preview = signer.loads(request.form.get('preview', ''), max_age=300)
+            except BadData:
+                abort(409, description='Review a fresh investigation preview before confirming.')
+            identities = preview['ids']
+        else:
+            identities = request.form.getlist('container_id')
+        saved = scoped_snapshot(connector_id, workflow)
         try:
-            investigations.enqueue(connector_id, metadata['revision'], actor(), operations.snapshot(connector_id),
-                                   ai_revision=workflow_revision(policy, workflow), settings=workflow,
-                                   log_destination=log_destination(policy, workflow['model']), check_metadata=True)
+            rows = selected_inventory(saved, identities, datetime.now(timezone.utc).timestamp())
+        except ValueError as error:
+            abort(409, description=str(error))
+        connection = registry.managed(connector_id)
+        destination = log_destination(policy, workflow['model'])
+        selected_names = {row.get('name') for row in rows}
+        log_names = [name for name in approved_log_names(policy, connection, workflow, saved, destination)
+                     if name in selected_names]
+        revision = workflow_revision(policy, workflow)
+        target = f"{connection['username']}@{connection['host']}:{connection['port']}" if connection else record['target']
+        binding = {
+            'actor': actor(), 'connector': connector_id, 'revision': metadata['revision'], 'workflow': revision,
+            'destination': destination, 'target': target, 'flow_id': workflow['flow_id'],
+            'ids': [row['id'] for row in rows], 'names': [row.get('name') for row in rows], 'logs': log_names,
+        }
+        if not confirm:
+            provider = MANAGED_MODELS.get(effective_model) if policy['endpoint'] == BUNDLED_HOLMES_URL else None
+            model = policy['connections'][provider]['model'] if provider else effective_model
+            line_limits = {name: limit for name, limit in log_line_limits(workflow, log_names).items() if name in log_names}
+            return render_template('investigation_preview.html', connector=record, target=target, rows=rows,
+                                   model=model or effective_model or 'HolmesGPT default', endpoint=policy['endpoint'],
+                                   workflow=workflow, logs=log_names, rows_observed=saved['last_success'],
+                                   line_limits=line_limits, log_lines=sum(line_limits.values()),
+                                   preview=signer.dumps(binding))
+        if preview != binding:
+            abort(409, description='The target, inventory, or AI settings changed. Review a new preview.')
+        if request.form.get('inventory_only') == '1':
+            log_names = []
+        try:
+            run = investigations.enqueue(connector_id, metadata['revision'], actor(), saved,
+                                         ai_revision=revision, settings=workflow, selected_logs=log_names,
+                                         log_destination=destination, selected_ids=identities, check_metadata=True)
         except ValueError as error:
             abort(409, description=str(error))
         audit(connector_id, 'investigation_requested')
-        return redirect(url_for('dashboard', connector_id=connector_id), code=303)
+        return redirect(url_for('investigation_run', connector_id=connector_id, run_id=run['id']), code=303)
 
     @app.route('/connectors/<int:connector_id>/ai', methods=['GET', 'POST'])
     def connector_ai(connector_id):
@@ -561,11 +768,23 @@ def create_app(config=None):
         if not allowed('admin', metadata):
             abort(404)
         policy = ai_settings_store.load()
-        workflow = investigations.settings(connector_id)
+        workflow = request_flow(connector_id, metadata, 'admin')
+        flows = investigations.flows(connector_id)
+        flow_id = workflow['flow_id']
         connection = registry.managed(connector_id) if metadata['kind'] == 'docker_ssh' else None
         aliases = model_aliases(policy)
         log_ready = log_capable(policy, connection)
-        choices = log_container_names(operations.snapshot(connector_id)) if log_ready else ()
+        snapshot_data = operations.snapshot(connector_id)
+        rows = (snapshot_data.get('inventory') or {}).get('containers', [])
+        restricted = {flow['project'] for flow in flows if flow.get('project') and not flow_allowed('admin', metadata, flow)}
+        container_projects = {row['name']: row.get('project', '') for row in rows
+                              if row.get('name') and row.get('project') not in restricted}
+        projects = sorted({project for project in container_projects.values() if project})
+        project = request.form.get('project', workflow.get('project', ''))
+        if project == '__unassigned__':
+            project = ''
+        assigned = {flow['project'] for flow in flows if flow['project'] and flow['flow_id'] != flow_id}
+        choices = tuple(name for name in log_container_names(snapshot_data) if name in container_projects) if log_ready else ()
         saved_containers = workflow['log_containers']
         saved_scope_current = (
             log_ready and connection['revision'] == workflow['log_connection']
@@ -576,7 +795,15 @@ def create_app(config=None):
             require_csrf()
             model = request.form.get('model', '').strip()
             selected = request.form.getlist('log_container')
+            environment = request.form.get('environment', workflow.get('environment') or metadata['environment'])
             try:
+                if metadata['kind'] == 'docker_ssh':
+                    if flow_id == 'new' and not request.form.get('project'):
+                        raise ValueError('Choose a scope for this flow.')
+                    if not environment or not allowed('admin', {**metadata, 'environment': environment}):
+                        abort(403)
+                    if project and project not in projects and project != workflow.get('project'):
+                        raise ValueError('Select a Compose project from this connector’s inventory.')
                 if model and model not in aliases:
                     raise ValueError('Choose a model from the current HolmesGPT model catalog.')
                 if selected:
@@ -588,12 +815,19 @@ def create_app(config=None):
                             or request.form.get('log_connection_revision') != connection['revision']):
                         raise ValueError('HolmesGPT or the SSH connection changed. Review the workflow before saving.')
                     permitted = set(choices)
-                    if saved_scope_current and log_destination(policy, model) == workflow['log_destination']:
-                        permitted.update(saved_containers)
+                    if project:
+                        permitted = {name for name in permitted if container_projects.get(name) == project}
+                    else:
+                        permitted = {name for name in permitted if container_projects.get(name) not in assigned}
+                    if saved_scope_current and project == (workflow.get('project') or '') and log_destination(policy, model) == workflow['log_destination']:
+                        permitted.update(name for name in saved_containers if name not in {row.get('name') for row in rows})
                     if not set(selected).issubset(permitted):
                         raise ValueError('Select containers from this connector’s current Docker inventory.')
-                investigations.save_settings(
+                saved_workflow = investigations.save_settings(
                     connector_id, paused=request.form.get('paused') == '1', model=model, log_containers=selected,
+                    flow_id=flow_id, name=request.form.get('name', workflow.get('name', '')),
+                    project=project, environment=environment, per_container_lines=request.form.get('per_container_lines') or None,
+                    expected_flow_revision=(request.form.get('flow_revision', workflow['revision']) if flows or flow_id != 'default' else None),
                     log_minutes=request.form.get('log_minutes', '15'), log_lines=request.form.get('log_lines', '200'),
                     log_connection=connection['revision'] if connection else '',
                     log_destination=log_destination(policy, model), metadata_revision=metadata['revision'],
@@ -601,10 +835,14 @@ def create_app(config=None):
             except ValueError as problem:
                 error = str(problem)
             else:
-                audit(connector_id, 'connector_ai_updated')
-                return redirect(url_for('connector_ai', connector_id=connector_id, saved='1'), code=303)
+                audit(connector_id, 'connector_ai_updated', {'flow_id': saved_workflow['flow_id']})
+                return redirect(url_for('connector_ai', connector_id=connector_id, saved='1',
+                                        flow_id=saved_workflow['flow_id']), code=303)
         return render_template(
             'connector_ai.html', connector=record, metadata=metadata, workflow=workflow, aliases=aliases,
+            flows=[flow for flow in flows if flow_allowed('admin', metadata, flow)],
+            projects=projects, container_projects=container_projects, assigned=assigned,
+            flow_environments=[env for env in ENVIRONMENTS if allowed('admin', {**metadata, 'environment': env})],
             default_model=policy['model'] or 'HolmesGPT default',
             available=connector_ai_available(metadata, policy, workflow),
             endpoint=policy['endpoint'], policy_revision=policy['revision'],
@@ -614,17 +852,88 @@ def create_app(config=None):
             error=error, saved=request.args.get('saved') == '1',
         ), 400 if error else 200
 
+    @app.route('/connectors/<int:connector_id>/ai/delete', methods=['GET', 'POST'])
+    def delete_flow(connector_id):
+        if not authorized():
+            return redirect(url_for('login'))
+        if request.method == 'POST':
+            require_csrf()
+        record = active_connector(connector_id, 'admin')
+        metadata = operations.metadata(connector_id)
+        flow = request_flow(connector_id, metadata, 'admin')
+        if metadata['kind'] != 'docker_ssh' or flow['flow_id'] == 'new':
+            abort(404)
+        error = None
+        if request.method == 'POST':
+            try:
+                investigations.delete_flow(
+                    connector_id, flow['flow_id'], request.form.get('flow_revision'),
+                    request.form.get('connector_revision'),
+                    lambda db: audit(connector_id, 'flow_deleted', {
+                        key: flow[key] for key in ('flow_id', 'name', 'project', 'environment')
+                    }, db=db),
+                )
+            except ValueError as problem:
+                error = str(problem)
+            else:
+                return redirect(url_for('dashboard', connector_id=connector_id, deleted='1'), code=303)
+        return render_template('delete_flow.html', connector=record, workflow=flow,
+                               metadata=metadata, error=error), 409 if error else 200
+
+    @app.get('/connectors/<int:connector_id>/investigations/<run_id>')
+    def investigation_run(connector_id, run_id):
+        if not authorized():
+            return redirect(url_for('login'))
+        record = active_connector(connector_id, 'operate')
+        result = investigations.get(connector_id, operations.metadata(connector_id)['revision'], run_id)
+        if result is None or not flow_allowed('operate', operations.metadata(connector_id), {'environment': result.get('flow_environment')}):
+            abort(404)
+        metadata = operations.metadata(connector_id)
+        back_flow = next((flow['flow_id'] for flow in investigations.flows(connector_id)
+                          if flow['flow_id'] == result['flow_id'] and flow_allowed('view', metadata, flow)), None)
+        return render_template('investigation_run.html', active=record, investigation=result, back_flow=back_flow)
+
+    @app.post('/connectors/<int:connector_id>/investigations/<run_id>/guidance')
+    def steer_investigation(connector_id, run_id):
+        if not authorized():
+            return redirect(url_for('login'))
+        require_csrf()
+        active_connector(connector_id, 'operate')
+        metadata = operations.metadata(connector_id)
+        run = investigations.get(connector_id, metadata['revision'], run_id)
+        if not run or not flow_allowed('operate', metadata, {'environment': run['flow_environment']}):
+            abort(404)
+        try:
+            workflow = investigations.settings(connector_id, run['flow_id'])
+        except ValueError:
+            abort(409, description='The investigation flow is no longer available.')
+        if not flow_allowed('operate', metadata, workflow):
+            abort(404)
+        client, revision = prepare_investigation(connector_id, run['flow_id'])
+        if client is None:
+            abort(409, description='AI investigations are paused or unavailable for this flow.')
+        try:
+            investigations.steer(connector_id, metadata['revision'], run_id, revision, actor(),
+                                 request.form.get('focus', ''), scope_current=scope_current)
+        except ValueError as error:
+            abort(409, description=str(error))
+        return redirect(url_for('investigation_run', connector_id=connector_id, run_id=run_id), code=303)
+
     @app.get('/api/connectors/<int:connector_id>/investigation')
     def investigation_activity(connector_id):
         if not authorized():
             return jsonify(error='Sign in required.'), 401
         active_connector(connector_id, 'operate')
         metadata = operations.metadata(connector_id)
-        if not allowed('operate', metadata):
+        run_id = request.args.get('run')
+        result = (investigations.get(connector_id, metadata['revision'], run_id) if run_id is not None
+                  else investigations.latest(connector_id, metadata['revision'], request_flow(connector_id, metadata, 'operate')['flow_id']))
+        if result is None or not flow_allowed('operate', metadata, {'environment': result.get('flow_environment')}):
             abort(404)
-        result = investigations.latest(connector_id, metadata['revision'])
-        if result is None or (request.args.get('run') and result['id'] != request.args['run']):
-            abort(404)
+        if request.args.get('activity_only') == '1':
+            result.pop('collected_logs', None)
+            result['summary_html'] = findings_html(result['summary'])
+            result['workflow_steps'] = workflow_steps(result)
         return jsonify(result)
 
     @app.post('/connectors/<int:connector_id>/recovery')
@@ -826,4 +1135,7 @@ def create_app(config=None):
             telemetry=telemetry,
         ), status
 
+    from .report_delivery import register_reports
+    register_reports(app, registry, key_path, investigations, operations, authorized, can_manage_ai,
+                     active_connector, flow_allowed, require_csrf, audit)
     return app

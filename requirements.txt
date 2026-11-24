@@ -5,3 +5,4 @@ paramiko>=4,<6
 psycopg[binary]>=3.3,<4
 requests>=2.32,<3
 waitress>=3,<4
+markdown-it-py>=4,<5

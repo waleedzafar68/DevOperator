@@ -17,6 +17,7 @@ class InvestigationTests(unittest.TestCase):
         registry = ConnectorRegistry(Path(directory.name) / 'connectors.sqlite3')
         self.connector = registry.save('Docker staging')
         self.store = InvestigationStore(registry)
+        self.store.save_settings(self.connector, paused=False, model='', log_containers=[], log_minutes=15, log_lines=200)
         self.revision = 'first-revision'
         self.snapshot = {
             'status': 'healthy',
@@ -56,6 +57,38 @@ class InvestigationTests(unittest.TestCase):
         self.assertTrue(run_next(self.store, client, lambda connector: None))
         client.investigate.assert_not_called()
         self.assertEqual(self.store.latest(self.connector, self.revision)['status'], 'failed')
+
+    def test_late_guidance_triggers_one_follow_up_on_the_same_evidence(self):
+        run = self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot)
+
+        def steer(text):
+            self.store.steer(self.connector, self.revision, run['id'], None, 'operator', text)
+
+        steer('Review health.')
+        client = Mock(model='test')
+
+        def analyze(payload):
+            if client.investigate.call_count == 1:
+                self.assertEqual(payload['operator_guidance'], ['Review health.'])
+                steer('Consider restart timing.')
+                return 'Initial findings.'
+            self.assertEqual(payload['operator_guidance'], ['Review health.', 'Consider restart timing.'])
+            with self.assertRaisesRegex(ValueError, 'closed'):
+                steer('Third pass.')
+            return 'Revised findings.'
+
+        client.investigate.side_effect = analyze
+        run_next(self.store, client, lambda _: self.revision)
+        self.assertEqual(client.investigate.call_count, 2)
+        first, second = [call.args[0] for call in client.investigate.call_args_list]
+        self.assertEqual(first['context'], second['context'])
+        result = self.store.get(self.connector, self.revision, run['id'])
+        self.assertEqual(result['summary'], 'Revised findings.')
+        self.assertFalse(result['guidance_open'])
+        self.assertEqual([e['stage'] for e in result['activity']],
+                         ['queue', 'guidance', 'inventory', 'holmes', 'guidance', 'holmes', 'findings'])
+        with patch('devoperator.investigation.time', return_value=10**10):
+            self.assertNotIn('Review health.', str(self.store.get(self.connector, self.revision, run['id'])))
 
     def test_log_evidence_and_activity_are_recorded(self):
         identity = '1' * 64

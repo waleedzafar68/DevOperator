@@ -1,21 +1,142 @@
-"""Private OpenAI-compatible relay for the managed DeepSeek model."""
+"""Private evidence-only relay for managed AI providers."""
 
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from time import monotonic
+from time import monotonic, time
+from urllib.parse import quote, urlsplit
 
 import requests
+from urllib3 import HTTPSConnectionPool
+from urllib3.exceptions import HTTPError
 from flask import Flask, jsonify, request
 from waitress import serve
 
-from .ai_settings import AISettings, DEEPSEEK_URL
+from .ai_settings import AISettings, compatible_endpoint
 from .connectors import PostgresConnectorRegistry, database_url
-from .investigation import MANAGED_DEEPSEEK, MANAGED_MODEL_MARKER, InvestigationUnavailable
+from .investigation import MANAGED_MODELS, MANAGED_MODEL_MARKER, InvestigationUnavailable
+
+
+MAX_BODY = 128 * 1024
+
+
+def _public_address(host, port):
+    addresses = [ipaddress.ip_address(item[4][0]) for item in socket.getaddrinfo(
+        host, port, type=socket.SOCK_STREAM
+    )]
+    if not addresses or any(
+        not address.is_global or address.is_multicast or getattr(address, 'ipv4_mapped', None)
+        or getattr(address, 'sixtofour', None) or getattr(address, 'teredo', None)
+        or address in ipaddress.ip_network('64:ff9b::/96') or address in ipaddress.ip_network('64:ff9b:1::/48')
+        for address in addresses
+    ):
+        raise ValueError('Custom model endpoints must resolve to public IP addresses.')
+    return str(next((address for address in addresses if address.version == 4), addresses[0]))
+
+
+def _request_provider(provider, endpoint, path, payload, headers, seconds):
+    deadline = monotonic() + seconds
+    method = 'GET' if payload is None else 'POST'
+    if provider in ('litellm', 'custom'):
+        # Pin the validated DNS result while retaining certificate and hostname verification.
+        target = urlsplit(compatible_endpoint(endpoint))
+        port = target.port or 443
+        address = _public_address(target.hostname, port)
+        remaining = max(0.1, deadline - monotonic())
+        with HTTPSConnectionPool(
+            address, port, assert_hostname=target.hostname, server_hostname=target.hostname,
+            cert_reqs='CERT_REQUIRED',
+        ) as pool:
+            response = pool.request(
+                method, target.path + path, body=json.dumps(payload).encode(),
+                headers={**headers, 'Host': target.netloc, 'Content-Type': 'application/json'},
+                timeout=remaining, retries=False, redirect=False, preload_content=False,
+            )
+            try:
+                return _read_response(response.status, response.stream(8192), deadline)
+            finally:
+                response.close()
+    with requests.request(
+        method, endpoint + path, json=payload, headers=headers, timeout=(min(5, seconds), seconds),
+        allow_redirects=False, stream=True,
+    ) as response:
+        return _read_response(response.status_code, response.iter_content(8192), deadline)
+
+
+def _read_response(status, chunks, deadline):
+    if status != 200:
+        raise InvestigationUnavailable(f'Provider returned HTTP {status}.')
+    data = bytearray()
+    for chunk in chunks:
+        data.extend(chunk)
+        if len(data) > MAX_BODY or monotonic() > deadline:
+            raise ValueError('Provider response exceeded its limits.')
+    document = json.loads(data)
+    if not isinstance(document, dict):
+        raise ValueError('Invalid provider response.')
+    return document
+
+
+def provider_completion(provider, config, key, messages, *, max_tokens=2048, seconds=24):
+    headers = {'Authorization': f'Bearer {key}'}
+    model = config['model']
+    endpoint = config['endpoint']
+    if provider == 'cursor':
+        document = _request_provider(provider, endpoint, '/v1/models', None, headers, seconds)
+        if not isinstance(document.get('items') if 'items' in document else document.get('models'), list):
+            raise ValueError('Invalid Cursor model list.')
+        return None
+    system, user = (message['content'] for message in messages)
+    if provider == 'claude':
+        headers = {'x-api-key': key, 'anthropic-version': '2023-06-01'}
+        if config['workspace']:
+            headers['anthropic-workspace-id'] = config['workspace']
+        payload = {'model': model, 'system': system, 'messages': [messages[1]], 'max_tokens': max_tokens}
+        document = _request_provider(provider, endpoint, '/messages', payload, headers, seconds)
+        content = ''.join(part['text'] for part in document['content'] if part.get('type') == 'text')
+    elif provider == 'bedrock':
+        payload = {
+            'system': [{'text': system}], 'messages': [{'role': 'user', 'content': [{'text': user}]}],
+            'inferenceConfig': {'maxTokens': max_tokens},
+        }
+        path = f"/model/{quote(model, safe='')}/converse"
+        document = _request_provider(provider, endpoint, path, payload, headers, seconds)
+        content = ''.join(part.get('text', '') for part in document['output']['message']['content'])
+    else:
+        budget = 'max_completion_tokens' if provider == 'openai' else 'max_tokens'
+        payload = {'model': model, 'messages': messages, 'stream': False, budget: max_tokens}
+        if provider == 'deepseek':
+            payload['thinking'] = {'type': 'disabled'}
+        document = _request_provider(provider, endpoint, '/chat/completions', payload, headers, seconds)
+        content = document['choices'][0]['message']['content']
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError('Provider returned no text.')
+    return content.replace(key, '[redacted]')
+
+
+def test_provider(settings, provider):
+    revision = settings.load()['connections'][provider]['revision']
+    config, key = settings.provider_credentials(provider, revision)
+    try:
+        provider_completion(provider, config, key, [
+            {'role': 'system', 'content': 'This is a connectivity test.'},
+            {'role': 'user', 'content': 'Reply with OK.'},
+        ], max_tokens=128, seconds=8)
+    except InvestigationUnavailable:
+        settings.record_provider_test(provider, revision, verified=False)
+        raise
+    except (requests.RequestException, HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError,
+            IndexError, RecursionError) as error:
+        settings.record_provider_test(provider, revision, verified=False)
+        raise InvestigationUnavailable('The provider could not be reached or returned an invalid response.') from error
+    settings.record_provider_test(provider, revision, verified=True)
+    return config
 
 
 def _gateway_token(path):
@@ -35,7 +156,7 @@ def _gateway_token(path):
 
 def create_gateway(settings, token):
     app = Flask(__name__)
-    app.config['MAX_CONTENT_LENGTH'] = 128 * 1024
+    app.config['MAX_CONTENT_LENGTH'] = MAX_BODY
 
     @app.get('/healthz')
     def health():
@@ -47,7 +168,8 @@ def create_gateway(settings, token):
         if not hmac.compare_digest(supplied, f'Bearer {token}'.encode()):
             return jsonify(error={'message': 'Model gateway authentication failed.'}), 401
         payload = request.get_json(silent=True)
-        if not isinstance(payload, dict) or payload.get('model') != MANAGED_DEEPSEEK or payload.get('stream'):
+        model = payload.get('model') if isinstance(payload, dict) else None
+        if not isinstance(model, str) or model not in MANAGED_MODELS or payload.get('stream'):
             return jsonify(error={'message': 'Unsupported model request.'}), 400
         messages = payload.get('messages')
         if not isinstance(messages, list) or len(messages) != 2 or any(not isinstance(m, dict) for m in messages):
@@ -61,36 +183,24 @@ def create_gateway(settings, token):
         revision = marker.removeprefix(MANAGED_MODEL_MARKER)
         if not separator or not marker.startswith(MANAGED_MODEL_MARKER) or not re.fullmatch(r'[a-f0-9]{32}', revision):
             return jsonify(error={'message': 'Select the managed model in DevOperator AI settings.'}), 400
+        provider = MANAGED_MODELS[model]
         try:
-            provider, key = settings.deepseek_credentials(revision)
+            config, key = settings.provider_credentials(provider, revision)
         except InvestigationUnavailable as error:
             return jsonify(error={'message': str(error)}), 409
-        if provider['endpoint'] != DEEPSEEK_URL:
-            return jsonify(error={'message': 'Invalid DeepSeek API endpoint.'}), 409
-        outgoing = {
-            'model': provider['model'], 'stream': False, 'max_tokens': 2048,
-            'messages': [{'role': 'system', 'content': system['content']}, {'role': 'user', 'content': prompt}],
-        }
-        deadline = monotonic() + 30
         try:
-            with requests.post(
-                DEEPSEEK_URL + '/chat/completions', json=outgoing,
-                headers={'Authorization': f'Bearer {key}'}, timeout=(5, 24), allow_redirects=False, stream=True,
-            ) as response:
-                if response.status_code != 200:
-                    status = response.status_code if response.status_code in (400, 401, 402, 403, 404, 429) else 502
-                    return jsonify(error={'message': f'DeepSeek returned HTTP {response.status_code}.'}), status
-                data = bytearray()
-                for chunk in response.iter_content(8192):
-                    data.extend(chunk)
-                    if len(data) > 128 * 1024 or monotonic() > deadline:
-                        raise ValueError('Provider response exceeded its limits')
-                document = json.loads(data)
-                if not isinstance(document, dict) or not isinstance(document.get('choices'), list):
-                    raise ValueError('Invalid provider response')
-                return jsonify(document)
-        except (requests.RequestException, ValueError, RecursionError):
-            return jsonify(error={'message': 'DeepSeek response was unavailable or invalid.'}), 502
+            content = provider_completion(provider, config, key, [
+                {'role': 'system', 'content': system['content']}, {'role': 'user', 'content': prompt},
+            ])
+            return jsonify(id=f'chatcmpl-{secrets.token_hex(12)}', object='chat.completion', model=model,
+                           created=int(time()),
+                           choices=[{'index': 0, 'message': {'role': 'assistant', 'content': content},
+                                     'finish_reason': 'stop'}])
+        except InvestigationUnavailable as error:
+            return jsonify(error={'message': str(error)}), 502
+        except (requests.RequestException, HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError,
+                IndexError, RecursionError):
+            return jsonify(error={'message': 'Provider response was unavailable or invalid.'}), 502
 
     return app
 

@@ -50,9 +50,28 @@ if (aiProvider) {
   const optional = document.getElementById('ai-model-optional');
   aiProvider.addEventListener('change', () => {
     const [selection] = aiProvider.selectedOptions;
-    if (selection) providerHint.textContent = selection.dataset.description;
+    if (selection) {
+      providerHint.textContent = selection.dataset.description;
+      const managedAliases = document.getElementById('managed-models');
+      const wasManaged = Array.from(managedAliases.options).some(option => option.value === modelAlias.value);
+      if (!modelAlias.value || wasManaged) modelAlias.value = selection.dataset.managedAlias || '';
+    }
     modelAlias.required = aiProvider.value !== 'holmes_default';
     modelAlias.placeholder = modelAlias.required ? 'Enter a configured alias' : 'Use the HolmesGPT default';
     optional.hidden = modelAlias.required;
   });
+}
+
+for (const row of document.querySelectorAll('[data-env-policy]')) {
+  const allow = row.querySelector('[name="environments"]');
+  const automatic = row.querySelector('[name="auto_environments"]');
+  const logs = row.querySelector('[name="auto_log_environments"]');
+  const applyPolicy = () => {
+    automatic.disabled = !allow.checked;
+    if (automatic.disabled) automatic.checked = false;
+    logs.disabled = !automatic.checked;
+    if (logs.disabled) logs.checked = false;
+  };
+  row.addEventListener('change', applyPolicy);
+  applyPolicy();
 }

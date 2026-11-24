@@ -1,0 +1,10 @@
+{% if investigation.guidance_open %}
+<form data-steering-form method="post" action="{{ url_for('steer_investigation', connector_id=active.id, run_id=investigation.id) }}">
+  <h2>Steer this investigation</h2>
+  <input type="hidden" name="csrf" value="{{ session.csrf }}">
+  <label for="investigation-focus">What should the analysis focus on?</label>
+  <textarea id="investigation-focus" name="focus" rows="2" maxlength="600" required aria-describedby="steering-help"></textarea>
+  <p id="steering-help">Your question goes to the configured model with this run’s selected evidence. Guidance added during analysis is included in one follow-up.</p>
+  <button class="button" type="submit">Add guidance</button>
+</form>
+{% endif %}

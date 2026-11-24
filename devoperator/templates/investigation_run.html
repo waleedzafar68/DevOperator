@@ -1,0 +1,53 @@
+{% extends 'base.html' %}
+{% block title %}Investigation {{ investigation.id[:8] }} · {{ active.name }}{% endblock %}
+{% block body %}
+<main class="connector-page investigation-page">
+  <a class="back-link" href="{{ url_for('dashboard', connector_id=active.id, flow_id=back_flow) }}">← Back to {{ active.name }}</a>
+  <article class="connector-card">
+    <h1>{{ active.name }} investigation</h1>
+    <p>{% if investigation.flow_name %}<strong>{{ investigation.flow_name }}</strong> · {% endif %}{% if investigation.flow_environment %}{{ investigation.flow_environment|capitalize }} · {% endif %}Run <code>{{ investigation.id[:8] }}</code></p>
+    <p>Requested by {{ investigation.actor or 'operator' }} · <time datetime="{{ investigation.created_at }}">{{ investigation.created_at }}</time></p>
+    {% if investigation.finished_at %}<p>Finished <time datetime="{{ investigation.finished_at }}">{{ investigation.finished_at }}</time></p>{% endif %}
+    {% if investigation.status == 'succeeded' and investigation.summary and not investigation.expired %}
+    <a class="button" href="{{ url_for('investigation_report', connector_id=active.id, run_id=investigation.id) }}">Send investigation report</a>
+    {% endif %}
+    {% set dedicated_run = true %}
+    {% include 'investigation_activity.html' %}
+    {% if investigation.evidence %}
+    <h2>Inventory evidence</h2>
+    <p><code>{{ investigation.evidence.evidence_id }}</code> · Observed <time datetime="{{ investigation.evidence.observed_at }}">{{ investigation.evidence.observed_at }}</time></p>
+    {% if investigation.evidence.containers %}
+    <ul>{% for container in investigation.evidence.containers %}<li>{{ container.name or container.id }} · {{ container.state }} · Health {{ container.health }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% endif %}
+    {% if investigation.collected_logs %}
+    <h2>Collected Docker logs</h2>
+    <p>Open a container to browse its redacted log window.</p>
+    {% for log in investigation.collected_logs %}
+    <details>
+      <summary>{{ log.container }} · {{ log.lines|length ~ ' retained lines' if log.status == 'collected' else 'Unavailable' }}</summary>
+      {% if log.status == 'collected' %}
+      <p><code>{{ log.evidence_id }}</code>{% if log.since %} · {{ log.since }} to {{ log.until }} · Requested up to {{ log.limit }} lines{% endif %}</p>
+      {% if log.tail_limit_reached %}<p>The Docker tail reached the line limit. Earlier logs may exist in this window.</p>{% endif %}
+      {% if log.truncated %}<p>Some log text was shortened or omitted to fit the retention limits.</p>{% endif %}
+      <pre class="investigation-evidence">{{ log.lines|join('\n') or 'No log lines were returned in this window.' }}</pre>
+      {% else %}<p>{{ log.reason }}</p>{% endif %}
+    </details>
+    {% endfor %}
+    {% endif %}
+    <h2>Evidence gaps</h2>
+    {% if investigation.expired %}<p>The evidence retention window has ended.</p>
+    {% elif investigation.status in ['queued', 'running'] %}<p>Evidence collection and analysis are in progress.</p>
+    {% elif investigation.evidence and investigation.evidence.logs %}
+      {% set missing = investigation.evidence.logs|rejectattr('status', 'equalto', 'collected')|list %}
+      {% if missing %}<ul>{% for log in missing %}<li>{{ log.container }} · {{ log.reason }}</li>{% endfor %}</ul>
+      {% else %}<p>All scoped Docker log sources returned evidence.</p>{% endif %}
+    {% else %}<p>This run contains inventory only. No Docker logs were collected.</p>{% endif %}
+    <h2>Next action</h2>
+    {% if investigation.expired %}<p>Refresh inventory and start a new investigation for current evidence.</p>
+    {% elif investigation.status == 'failed' %}<p>Review the recorded failure, then refresh the connector inventory before retrying.</p>
+    {% elif investigation.status == 'succeeded' %}<p>Check the findings against the recorded evidence before acting on any suggested cause.</p>
+    {% else %}<p>Follow the activity above while the worker completes this run.</p>{% endif %}
+  </article>
+</main>
+{% endblock %}

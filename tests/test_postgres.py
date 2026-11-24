@@ -96,3 +96,27 @@ class PostgresRegistryTests(unittest.TestCase):
         self.assertEqual(view['id'], result['id'])
         self.assertEqual(view['evidence'], {'safe': True})
         self.assertEqual([entry['stage'] for entry in view['activity']], ['queue', 'holmes', 'findings'])
+
+    def test_worker_restart_preserves_unhealthy_episode_and_operator_guidance(self):
+        connector = self.registry.save('Drill fixture')
+        operations = ConnectorOperations(self.registry)
+        metadata = operations.save_metadata(connector, kind='docker_ssh')
+        store = InvestigationStore(self.registry)
+        flow = store.save_settings(connector, flow_id='new', project='drill', name='Probe',
+                                   environment='staging', paused=False, model='', log_containers=[],
+                                   log_minutes=15, log_lines=100)
+        operations.enqueue(connector)
+        operations.finish(operations.claim(), inventory={'containers': [
+            {'name': 'probe', 'id': 'a' * 64, 'project': 'drill', 'state': 'running', 'health': 'unhealthy'}
+        ]})
+        snapshot = operations.snapshot(connector)
+        self.assertTrue(store.observe_unhealthy(connector, metadata['revision'], flow, snapshot, 'policy', [], ''))
+        reopened = InvestigationStore(PostgresConnectorRegistry(self.url))
+        self.assertFalse(reopened.observe_unhealthy(connector, metadata['revision'], flow, snapshot, 'policy', [], ''))
+        job = dict(reopened.claim())
+        store.steer(connector, metadata['revision'], job['id'], 'policy', 'operator', 'Review probe timing.')
+        reopened.record(job, 'holmes', 'Analyzing.', {})
+        self.assertTrue(reopened.finish(job, summary='Probe failed.', submitted_notes=1))
+        view = store.get(connector, metadata['revision'], job['id'])
+        self.assertEqual(view['status'], 'succeeded')
+        self.assertIn('Review probe timing.', [event.get('focus') for event in view['activity']])

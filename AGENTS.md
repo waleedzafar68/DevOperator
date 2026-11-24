@@ -2,18 +2,26 @@
 
 ## Project Structure
 
-This workspace starts empty. When adding the first module, follow the selected framework's layout for source code, tests, and assets. Record the actual paths in the root README so contributors can find each one. Keep generated output out of version control and add ignore rules when introducing a build tool.
+DevOperator is a Flask console for Docker VM and Airflow connectors. Start in `devoperator/__init__.py` for web routes and `devoperator/worker.py` for scheduled collection. Connector access lives in `connectors.py`, `managed_ssh.py`, and the runtime adapters. Edit Jinja templates in `devoperator/templates/` and browser assets in `devoperator/static/`. The root `compose.yaml` runs the app, worker, PostgreSQL, and HolmesGPT. The separate `drills/noodleflow/compose.yaml` defines the test workload.
 
-## Development and Testing
+## Local Development and Testing
 
-- Document prerequisites and the exact install, build, test, and local run commands in the README when the toolchain is added. Include the working directory if commands run from a subdirectory.
-- When a test runner is available, use its naming and placement conventions. Run the relevant tests after changing behavior and include a regression test for a bug fix when the existing suite would miss it.
-- Once Git is initialized, run `git status --short` to review changed files and `git diff --check` to catch whitespace errors in unstaged changes. Use `git diff --cached --check` to check staged changes.
+Run commands from the repository root. Follow the README for first-time database credentials and operator password setup.
 
-## Coding Style and Naming
+- `docker compose up -d --build --wait` builds and starts the stack. Use `docker compose ps` to check health.
+- `.\.venv\Scripts\python -m unittest discover -s tests -v` runs the local Python suite. Put regression cases in `tests/test_<feature>.py` and name test methods `test_<behavior>`.
+- With Compose running, use the following PowerShell command to exercise PostgreSQL persistence in a temporary schema.
 
-Follow the indentation, filename casing, and naming patterns of nearby files. Use the configured formatter and linter once they are available. When adding the first files in a language, follow its standard conventions and document any project-specific choices alongside the tooling.
+```powershell
+docker compose run --rm --no-deps --volume "${PWD}/tests:/checks:ro" -e DEVOPERATOR_TEST_POSTGRES=1 app python -m unittest discover -s /checks -v
+```
 
-## Commits and Pull Requests
+## Investigation Workflow
 
-Use short, imperative commit subjects such as `Document local setup`. In a pull request, explain what changed and why, list the checks you ran, and link the related issue when one exists. Include screenshots for changes to a visible interface.
+Keep automatic investigations and automatic log collection independently configurable per environment. In `investigation.py`, preserve flow scope, container approvals, and duplicate suppression across repeated unhealthy observations. Operator steering reuses the evidence collected for the run. Render findings through `findings.py` so model output is escaped consistently across console and email. In `report_delivery.py`, check the connector, team, and flow environment before offering or sending to a destination. Use mocked transports in delivery tests.
+
+## Style and Review
+
+Use four-space Python indentation, snake_case functions and modules, and PascalCase classes. Follow nearby Jinja and JavaScript conventions. Keep credentials, webhook URLs, and local instance data out of Git. Run `git diff --cached --check` before committing.
+
+Use short imperative commit subjects such as `Select AI log containers from Docker inventory`. In pull requests, describe the operator-visible change, link any related issue, and list the checks run. Include screenshots for visible UI changes.

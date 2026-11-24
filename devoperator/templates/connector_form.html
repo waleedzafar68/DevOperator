@@ -90,7 +90,7 @@
         <label for="metrics-url">Metrics URL</label>
         <input type="url" id="metrics-url" name="metrics_url" maxlength="1000" value="{{ telemetry.metrics_url }}">
       </details>
-      <button class="primary" type="submit">Save connector</button>
+      <button class="primary" type="submit">{{ 'Save connector' if connector_id else 'Save and continue to connection setup' }}</button>
     </form>
   </section>
 </main>

@@ -1,6 +1,8 @@
 {% extends 'base.html' %}
 {% block title %}{{ provider.inventory_label if provider else 'Docker inventory' }} · DevOperator{% endblock %}
 {% block body %}
+{% set workflow = workflow or ai_workflow %}
+{% set selected_flow = workflow.flow_id if workflow else none %}
 <div class="shell">
   <aside class="sidebar">
     <a class="brand" href="{{ url_for('dashboard') }}"><span class="brand-mark" aria-hidden="true">›_</span>DevOperator</a>
@@ -20,6 +22,7 @@
       <span class="nav-caption settings-nav-group">Settings</span>
       <a class="nav-link" href="{{ url_for('ai_settings') }}">AI configuration</a>
       <a class="nav-link" href="{{ url_for('holmes_settings') }}">HolmesGPT</a>
+      <a class="nav-link" href="{{ url_for('report_settings') }}">Report destinations</a>
       {% endif %}
     </nav>
     <div class="account">
@@ -43,15 +46,15 @@
     </header>
     <div class="content">
       <div class="page-heading">
-        <div><h1>{{ provider.inventory_label if provider else 'Docker inventory' }}</h1>
-        <p>{{ 'Workflow inventory from your Airflow scheduler.' if provider and provider.key == 'airflow' else 'Container state and health on your Docker VM.' }}</p></div>
-        {% if background and can_test and metadata.enabled and (provider.key == 'airflow' or setup and setup.fingerprint or active.target) %}
-        <form method="post" action="{{ url_for('test_connector', connector_id=active.id) }}">
+        <div><h1>{{ active.name if active else 'Docker inventory' }}</h1>
+        <p>{{ provider.inventory_label if provider else 'Container state and health on your Docker VM.' }}</p></div>
+        {% if background and can_test and metadata.enabled and (provider.key == 'airflow' or ((setup and setup.fingerprint or active.target) and (not workflow or (inventory.checked_at and not inventory.error and not inventory.stale)))) %}
+        <form method="post" action="{{ url_for('test_connector', connector_id=active.id, flow_id=selected_flow) }}">
           <input type="hidden" name="csrf" value="{{ session.csrf }}">
           <button class="button refresh" type="submit" {% if inventory.job_pending %}disabled{% endif %}>{{ 'Test connection' if not inventory.checked_at else 'Refresh inventory' }}</button>
         </form>
         {% elif not background and inventory.mode != 'unconfigured' %}
-        <a class="button refresh" href="{{ url_for('dashboard', connector_id=active.id if active else none) }}"><span aria-hidden="true">↻</span> Refresh inventory</a>
+        <a class="button refresh" href="{{ url_for('dashboard', connector_id=active.id if active else none, flow_id=selected_flow) }}"><span aria-hidden="true">↻</span> Refresh inventory</a>
         {% endif %}
       </div>
 
@@ -63,16 +66,78 @@
         </div>
         <div class="connection-status">
           {% if metadata and not metadata.enabled %}<span class="pill neutral">Disabled</span>
-          {% elif inventory.job_pending %}<span class="pill neutral" data-connector-pending="{{ url_for('dashboard', connector_id=active.id) }}" role="status">Collecting inventory…</span>
+          {% elif inventory.job_pending %}<span class="pill neutral" data-connector-pending="{{ url_for('dashboard', connector_id=active.id, flow_id=selected_flow) }}" role="status">Collecting inventory…</span>
           {% elif inventory.error %}<span class="pill warning"><span class="dot amber"></span>Unavailable</span>
           {% elif inventory.mode == 'unconfigured' %}<span class="pill neutral">Unconfigured</span>
           {% elif inventory.mode == 'demo' %}<span class="pill neutral">Sample inventory</span>
           {% else %}<span class="pill success"><span class="dot green"></span>Connected</span>{% endif %}
           {% if inventory.checked_at %}<time datetime="{{ inventory.checked_at }}" title="Last successful collection">{{ inventory.checked_at[:10] }} {{ inventory.checked_at[11:19] }} UTC</time>{% endif %}
           {% if can_edit %}<a class="button" href="{{ url_for('connector_form', connector_id=active.id) }}">Edit connector</a>{% endif %}
-          {% if can_edit %}<a class="button" href="{{ url_for('connector_ai', connector_id=active.id) }}">AI workflow</a>{% endif %}
+          {% if can_edit_flow|default(can_edit) and not (flows and metadata.kind == 'docker_ssh') %}<a class="button" href="{{ url_for('connector_ai', connector_id=active.id, flow_id=selected_flow) }}">AI workflow</a>{% endif %}
         </div>
       </section>
+      {% if flows and metadata.kind == 'docker_ssh' %}
+      <section class="setup-card flow-switcher" aria-label="Investigation flows">
+        {% if request.args.get('deleted') == '1' %}<p role="status">Flow deleted.</p>{% endif %}
+        <div class="flow-heading">
+          <h2>Investigation flow</h2>
+          {% if can_edit %}<a class="button" href="{{ url_for('connector_ai', connector_id=active.id, flow_id='new') }}">+ Create flow</a>{% endif %}
+        </div>
+        <div class="flow-controls">
+          <form method="get" action="{{ url_for('dashboard', connector_id=active.id) }}">
+            <select id="active-flow" name="flow_id" aria-label="Open investigation flow">
+              {% for flow in flows %}<option value="{{ flow.flow_id }}" {% if flow.flow_id == selected_flow %}selected{% endif %}>{{ flow.name }} · {{ (flow.environment or metadata.environment)|capitalize }}</option>{% endfor %}
+            </select>
+            <button class="button" type="submit" data-open-flow>Open flow</button>
+          </form>
+          {% if can_edit_flow %}
+          <div class="flow-actions">
+            <a href="{{ url_for('connector_ai', connector_id=active.id, flow_id=selected_flow) }}">Edit flow</a>
+            <a class="flow-delete" href="{{ url_for('delete_flow', connector_id=active.id, flow_id=selected_flow) }}">Delete flow</a>
+          </div>
+          {% endif %}
+        </div>
+        <p class="flow-scope"><strong>Scope</strong> {{ workflow.project or ('Unassigned projects and standalone containers' if workflow.excluded_projects else 'All containers') }}</p>
+      </section>
+      {% elif metadata and metadata.kind == 'docker_ssh' %}
+      <section class="setup-card">{% if request.args.get('deleted') == '1' %}<p role="status">Flow deleted.</p>{% endif %}<h2>Investigation flows</h2>
+        <p>No investigation flows available.</p>
+        {% if can_edit %}<a class="button" href="{{ url_for('connector_ai', connector_id=active.id, flow_id='new') }}">Create flow</a>{% endif %}
+      </section>
+      {% endif %}
+      {% if ai_overview %}
+      <section class="setup-card connector-readiness" aria-labelledby="readiness-heading">
+        <div><h2 id="readiness-heading">Investigation readiness</h2>
+          <p><strong>{{ ai_overview.model }}</strong> · {{ 'Inherited from AI configuration' if ai_overview.inherited else 'Selected for this flow' if flows else 'Selected for this connector' }}</p>
+          <p>Evidence: inventory{% if ai_overview.log_count %} and approved logs from {{ ai_overview.log_count }} container{{ 's' if ai_overview.log_count != 1 }}{% endif %}</p>
+          {% if investigation %}<p>Latest investigation · <a href="{{ url_for('investigation_run', connector_id=active.id, run_id=investigation.id, flow_id=selected_flow) }}">{{ investigation.status|capitalize }}</a></p>{% endif %}
+        </div>
+        <div>
+          {% if not metadata.enabled %}
+            <p>This connector is disabled. A connector administrator can enable it.</p>
+            {% if can_edit %}<a class="button" href="{{ url_for('connector_form', connector_id=active.id) }}">Edit connector</a>{% endif %}
+          {% elif setup and not setup.fingerprint %}
+            <p>The VM’s host identity needs confirmation by a connector administrator.</p>
+            {% if can_edit %}<a class="button" href="#ssh-setup">Finish SSH setup</a>{% endif %}
+          {% elif not inventory.checked_at or inventory.error or inventory.stale %}
+            <p>{{ 'Inventory refresh in progress.' if inventory.job_pending else inventory.error or 'A connector operator needs to collect fresh Docker inventory.' }}</p>
+            {% if background and can_test and not inventory.job_pending and (setup or active.target) %}
+            <form method="post" action="{{ url_for('test_connector', connector_id=active.id, flow_id=selected_flow) }}"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="button">Refresh inventory</button></form>
+            {% elif can_edit and not setup and not active.target %}<a class="button" href="{{ url_for('connector_form', connector_id=active.id) }}">Enter VM details</a>{% endif %}
+          {% elif not background or not ai_overview.has_endpoint or ai_overview.global_paused or not ai_overview.environment_allowed %}
+            <p>{% if not background %}The deployment administrator must enable the background worker.{% elif not ai_overview.has_endpoint %}A platform administrator must connect HolmesGPT.{% elif ai_overview.global_paused %}AI investigations are paused by platform policy.{% else %}Platform policy excludes {{ workflow.environment or metadata.environment }}.{% endif %}</p>
+            {% if can_manage_ai and background %}<a class="button" href="{{ url_for('ai_settings', _anchor='policy-heading') if ai_overview.has_endpoint else url_for('holmes_settings') }}">{{ 'Review investigation policy' if ai_overview.has_endpoint else 'Connect HolmesGPT' }}</a>{% elif background %}<p>Contact a platform administrator.</p>{% endif %}
+          {% elif ai_workflow.paused or not ai_overview.model_available %}
+            <p>{{ 'Investigations are paused on this flow.' if ai_workflow.paused else 'The selected model is unavailable.' }} A connector administrator can update the workflow.</p>
+            {% if can_edit_flow|default(can_edit) %}<a class="button" href="{{ url_for('connector_ai', connector_id=active.id, flow_id=selected_flow) }}">Review AI workflow</a>{% endif %}
+          {% elif can_investigate %}
+            {% if investigation and investigation.status in ['queued', 'running'] %}
+            <a class="button" href="{{ url_for('investigation_run', connector_id=active.id, run_id=investigation.id, flow_id=selected_flow) }}">View active investigation</a>
+            {% else %}<a class="button" href="#containers-heading">Choose containers to investigate</a>{% endif %}
+          {% else %}<p>A connector operator can start an investigation.</p>{% endif %}
+        </div>
+      </section>
+      {% endif %}
       {% if metadata and (metadata.config.logs_url or metadata.config.metrics_url) %}
       <section class="connector-links" aria-label="Observability links">
         {% if metadata.config.logs_url %}<a class="button" href="{{ metadata.config.logs_url }}" target="_blank" rel="noopener noreferrer">Open logs</a>{% endif %}
@@ -81,8 +146,13 @@
       {% endif %}
 
       {% if setup and can_edit and metadata.enabled %}
-      <details class="setup-card" {% if not setup.verified or inventory.error %}open{% endif %}>
-        <summary>SSH setup and connection test</summary>
+      <details class="setup-card" id="ssh-setup" {% if not setup.verified or inventory.error %}open{% endif %}>
+        <summary>{{ 'Connection details and troubleshooting' if setup.fingerprint and inventory.checked_at and not inventory.error else 'Finish VM connection setup' }}</summary>
+        <ol class="vm-progress" aria-label="Connection progress">
+          <li>VM details saved</li>
+          <li>{{ 'Host identity pinned' if setup.fingerprint else 'Host identity pending' }}</li>
+          <li>{{ 'Inventory check failed' if inventory.error else 'Inventory received' if inventory.checked_at else 'Collecting inventory' if inventory.job_pending else 'Inventory test pending' }}</li>
+        </ol>
         <div class="setup-steps">
           <div>
             {% if setup.using_password %}
@@ -99,10 +169,10 @@
             {% endif %}
           </div>
           <div>
-            <h2>Verify the VM and test access</h2>
+            <h2>{{ 'Pinned VM identity' if setup.fingerprint else 'Review host identity' }}</h2>
             {% if setup.fingerprint %}
             <p class="fingerprint"><code>{{ setup.fingerprint }}</code></p>
-            {% if not background %}<form method="post" action="{{ url_for('test_connector', connector_id=active.id) }}">
+            {% if not background %}<form method="post" action="{{ url_for('test_connector', connector_id=active.id, flow_id=selected_flow) }}">
               <input type="hidden" name="csrf" value="{{ session.csrf }}">
               <button type="submit" class="button">Test connection</button>
             </form>{% endif %}
@@ -169,10 +239,19 @@
           <article><span><i class="dot amber"></i>Needs attention</span><strong>{{ counts.attention }}</strong></article>
           <article><span><i class="dot"></i>Stopped</span><strong>{{ counts.stopped }}</strong></article>
         </section>
-        <section class="inventory" aria-labelledby="containers-heading">
+        <section class="inventory" aria-labelledby="containers-heading" {% if active and background and metadata.enabled %}data-live-inventory="{{ url_for('dashboard', connector_id=active.id, flow_id=selected_flow) }}" data-latest-run="{{ investigation.id if investigation else '' }}"{% endif %}>
+          {% set selectable = can_investigate and ai_overview.model_available and inventory.checked_at and not inventory.error and not inventory.stale and (not investigation or investigation.status not in ['queued', 'running']) %}
           <div class="table-heading">
             <div><h2 id="containers-heading">Containers</h2><p id="container-count">{{ inventory.containers|length }} shown</p></div>
             <div class="filters">
+              {% if selectable %}
+              <form id="investigation-selection" method="post" action="{{ url_for('investigation_preview', connector_id=active.id, flow_id=selected_flow) }}">
+                <input type="hidden" name="csrf" value="{{ session.csrf }}">
+                <input type="hidden" name="flow_id" value="{{ selected_flow or 'default' }}">
+                <button class="button" type="submit" {% if workflow.project and not inventory.containers %}disabled{% endif %}>Preview investigation</button>
+                {% if inventory.containers %}<small id="selection-count" role="status">Select up to 50 containers to preview.</small>{% endif %}
+              </form>
+              {% endif %}
               <input type="search" id="container-search" aria-label="Search containers" placeholder="Search containers">
               <select id="container-filter" aria-label="Filter by state">
                 <option value="all">All states</option>
@@ -182,13 +261,21 @@
               </select>
             </div>
           </div>
+          {% if selectable %}
+          <div class="project-actions" data-project-picker hidden>
+            <label for="inventory-project">Compose project</label>
+            <select id="inventory-project" data-project-list></select>
+            <button class="button" type="button" data-select-project>Select project containers</button>
+          </div>
+          {% endif %}
           <div class="table-scroll" tabindex="0" aria-label="Docker containers">
             <table>
-              <thead><tr><th scope="col">Container</th><th scope="col">Image</th><th scope="col">State</th><th scope="col">Health</th><th scope="col">Ports</th></tr></thead>
+              <thead><tr>{% if selectable %}<th scope="col">Select</th>{% endif %}<th scope="col">Container</th><th scope="col">Image</th><th scope="col">State</th><th scope="col">Health</th><th scope="col">Ports</th></tr></thead>
               <tbody>
               {% for row in inventory.containers %}
                 <tr data-container-row data-state="{{ row.state }}" data-health="{{ row.health or '' }}" data-search="{{ row.name }} {{ row.id }} {{ row.image }}">
-                  <th scope="row"><strong>{{ row.name }}</strong><span class="container-id">{{ row.id }}</span></th>
+                  {% if selectable %}<td><input type="checkbox" form="investigation-selection" name="container_id" value="{{ row.id }}" data-project="{{ row.project or '' }}" aria-label="Investigate {{ row.name }}"></td>{% endif %}
+                  <th scope="row"><strong>{{ row.name }}</strong><span class="container-id">{{ row.id }}</span>{% if row.project %}<span class="container-id">{{ row.project }}{% if row.service %} / {{ row.service }}{% endif %}</span>{% endif %}</th>
                   <td><code>{{ row.image }}</code></td>
                   <td><span class="pill {{ 'success' if row.state == 'running' else 'neutral' }}" title="{{ row.status }}">{{ row.state|capitalize }}</span></td>
                   <td>{% if row.health %}<span class="health {{ 'health-warning' if row.health != 'healthy' else '' }}"><span class="dot {{ 'green' if row.health == 'healthy' else 'amber' }}"></span>{{ row.health|capitalize }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
@@ -198,51 +285,24 @@
               </tbody>
             </table>
           </div>
-          <p id="no-containers" class="no-containers" {% if inventory.containers %}hidden{% endif %}>{{ 'No containers match your filters.' if inventory.containers else 'This VM has no containers.' }}</p>
+          <p id="no-containers" class="no-containers" {% if inventory.containers %}hidden{% endif %}>{{ 'No containers match your filters.' if inventory.containers else 'No containers in this project.' if workflow and workflow.project else 'This VM has no containers.' }}</p>
         </section>
       {% endif %}
-      {% if can_investigate or investigation %}
+      {% if investigation_history %}
       <section class="setup-card history" aria-labelledby="investigation-heading">
         <h2 id="investigation-heading">Read-only investigation</h2>
-        {% if investigation %}
-        <div {% if investigation.status in ['queued', 'running'] %}data-investigation-feed="{{ url_for('investigation_activity', connector_id=active.id, run=investigation.id) }}"{% endif %}>
-          <p role="status" data-run-status>{{ investigation.status|capitalize }}</p>
-          <h3>Activity</h3>
-          <ol class="investigation-activity" data-run-events>
-            {% for event in investigation.activity %}
-            <li><time datetime="{{ event.at }}">{{ event.at[11:19] }} UTC</time> <span>{{ event.message }}</span></li>
-            {% endfor %}
-          </ol>
-          <details {% if not investigation.evidence %}hidden{% endif %} data-run-evidence>
-            <summary>Inspect evidence</summary>
-            {% set logs = investigation.evidence.logs if investigation.evidence else none %}
-            <div data-run-logs {% if not logs %}hidden{% endif %}>
-              <h4>Docker logs</h4>
-              <div data-log-results>
-                {% for log in logs or [] %}
-                <h5>{{ log.container }}</h5>
-                <pre class="investigation-evidence">{{ (log.lines|join('\n') or 'No log lines were returned in this window.') if log.status == 'collected' else log.reason }}</pre>
-                {% endfor %}
-              </div>
-            </div>
-            <details>
-              <summary>Evidence details</summary>
-              <pre class="investigation-evidence" data-evidence-json>{{ investigation.evidence|tojson(indent=2) if investigation.evidence else '' }}</pre>
-            </details>
-          </details>
-          <div class="investigation-summary" data-run-summary {% if not investigation.summary %}hidden{% endif %}>{{ investigation.summary or '' }}</div>
-          <p class="error-message" role="alert" data-run-error {% if not investigation.error %}hidden{% endif %}>{{ investigation.error or '' }}</p>
-        </div>
-        {% endif %}
-        {% if can_investigate and inventory.checked_at and not inventory.error and not inventory.stale %}
-        <form method="post" data-run-request action="{{ url_for('investigate_connector', connector_id=active.id) }}">
-          <input type="hidden" name="csrf" value="{{ session.csrf }}">
-          <button class="button" type="submit" {% if investigation and investigation.status in ['queued', 'running'] %}disabled{% endif %}>{{ 'Analyze inventory and logs' if ai_workflow.log_containers else 'Analyze inventory' }}</button>
-        </form>
-        {% endif %}
+        <h3>Recent investigations</h3>
+        <ol>
+          {% for run in investigation_history %}
+          <li><a href="{{ url_for('investigation_run', connector_id=active.id, run_id=run.id, flow_id=selected_flow) }}"><time datetime="{{ run.created_at }}">{{ run.created_at }}</time> · {{ run.id[:8] }}</a> · {{ run.status|capitalize }}</li>
+          {% endfor %}
+        </ol>
+        <details{% if investigation.status in ['queued', 'running'] %} open{% endif %}><summary>Latest run activity</summary>
+          {% include 'investigation_activity.html' %}
+        </details>
       </section>
       {% endif %}
-      {% if recovery_target or recovery_actions %}
+      {% if (not selected_flow or selected_flow == 'default') and (recovery_target or recovery_actions) %}
       <section class="setup-card history" aria-labelledby="recovery-heading">
         <h2 id="recovery-heading">Staging recovery</h2>
         {% if recovery_target and can_test %}
@@ -255,7 +315,7 @@
         {% for action in recovery_actions %}
         <article class="recovery-action">
           <strong>{{ action.target.project }} / {{ action.target.service }}</strong>
-          <span class="pill neutral" {% if action.state in ['queued', 'dispatching', 'running', 'verifying'] %}data-connector-pending="{{ url_for('dashboard', connector_id=active.id) }}"{% endif %}>{{ action.state|replace('_', ' ')|capitalize }}</span>
+          <span class="pill neutral" {% if action.state in ['queued', 'dispatching', 'running', 'verifying'] %}data-connector-pending="{{ url_for('dashboard', connector_id=active.id, flow_id=selected_flow) }}"{% endif %}>{{ action.state|replace('_', ' ')|capitalize }}</span>
           <p>{{ action.detail }}{% if action.execution_id %} Rundeck execution {{ action.execution_id }}.{% endif %}</p>
           {% if can_approve and action.state == 'awaiting_approval' and action.requested_by != viewer_id %}
           <div class="connector-links">

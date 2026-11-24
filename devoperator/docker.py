@@ -11,7 +11,9 @@ INVENTORY_COMMAND = (
     '"Project":{{json (.Label "com.docker.compose.project")}},'
     """"Service":{{json (.Label "com.docker.compose.service")}}}'"""
 )
-MAX_LOG_OUTPUT = 64 * 1024
+MAX_LOG_OUTPUT = 512 * 1024
+MAX_RETAINED_LOG_BYTES = 128 * 1024
+MAX_LOG_LINE_BYTES = 2048
 LOG_CONTAINER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 SENSITIVE_LOG_LINE = re.compile(
     r'(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,40}[_-]){0,8}(?:password|passwd|secret|(?:api|access|private|client)[ _-]?key|'
@@ -30,7 +32,7 @@ class InventoryUnavailable(Exception):
 def evidence_command(identity, name, start, end, limit):
     if (not re.fullmatch(r'[a-f0-9]{64}', identity) or not LOG_CONTAINER_NAME.fullmatch(name)
             or not all(type(value) is int for value in (start, end, limit))
-            or not 0 < end - start <= 3600 or start < 0 or not 1 <= limit <= 200):
+            or not 0 < end - start <= 3600 or start < 0 or not 1 <= limit <= 500):
         raise ValueError('Invalid Docker evidence scope.')
     return (
         f"""test "$(docker container inspect --format '{{{{.Name}}}}' {identity})" = '/{name}' && """
@@ -50,21 +52,28 @@ def parse_evidence(output, limit, credential=b''):
     source = ''.join(char for char in source if char in '\n\t' or unicodedata.category(char)[0] != 'C')
     source = KEY_BLOCK.sub('[private key redacted]', source)
     lines = []
-    remaining = 12000
-    for raw in reversed(source.splitlines()[-limit:]):
+    remaining = MAX_RETAINED_LOG_BYTES
+    source_lines = source.splitlines()
+    truncated = len(source_lines) > limit
+    for raw in reversed(source_lines[-limit:]):
         if not raw.strip():
             continue
         if SENSITIVE_LOG_LINE.search(raw):
             timestamp = re.match(r'^\d{4}-\d\d-\d\dT[0-9:.+-]+Z? ', raw)
             raw = (timestamp[0] if timestamp else '') + '[sensitive log line redacted]'
-        line = raw[:600]
-        if len(line) > remaining:
+        encoded = raw.encode('utf-8')
+        if len(encoded) > MAX_LOG_LINE_BYTES:
+            truncated = True
+            encoded = encoded[:MAX_LOG_LINE_BYTES]
+        if len(encoded) + 1 > remaining:
+            truncated = True
             break
-        lines.append(line)
-        remaining -= len(line)
+        lines.append(encoded.decode('utf-8', errors='ignore'))
+        remaining -= len(encoded) + 1
     return {
         'status': 'collected', 'restart_count': int(counts[1]), 'exit_code': int(counts[2]),
         'oom_killed': counts[3] == b'true', 'lines': list(reversed(lines)),
+        'truncated': truncated, 'tail_limit_reached': len(source_lines) >= limit,
     }
 
 

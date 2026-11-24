@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% block title %}Send investigation report · {{ record.name }}{% endblock %}
+{% block body %}
+<main class="connector-page">
+  <a class="back-link" href="{{ url_for('investigation_run', connector_id=record.id, run_id=run.id) }}">← Investigation</a>
+  <article class="connector-card">
+    <h1>Send investigation report</h1>
+    {% include 'report_findings.html' %}
+    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+    {% if destinations %}
+    <form method="post" class="connector-form">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <input type="hidden" name="attempt" value="{{ attempt }}">
+      <label>Destination <select name="destination" required>
+        {% for dest in destinations %}<option value="{{ dest.id }}">{{ dest.label }} · {{ channels[dest.channel] }}</option>{% endfor %}
+      </select></label>
+      <button class="button" type="submit">Send report</button>
+    </form>
+    {% else %}<p>No report destinations are configured for this connector and environment.</p>{% endif %}
+    {% if can_configure %}<a href="{{ url_for('report_settings') }}">Manage report destinations</a>{% endif %}
+    {% if history %}
+    <h2>Delivery history</h2>
+    <ul>{% for entry in history %}<li>{{ entry.created_at }} UTC · {{ entry.label }} · {{ {'accepted':'Accepted by destination', 'unconfirmed':'Delivery unconfirmed', 'pending':'Awaiting confirmation'}[entry.status] }}</li>{% endfor %}</ul>
+    {% endif %}
+  </article>
+</main>
+{% endblock %}

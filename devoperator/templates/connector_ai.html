@@ -1,10 +1,10 @@
 {% extends 'base.html' %}
-{% block title %}AI workflow · {{ connector.name }} · DevOperator{% endblock %}
+{% block title %}{{ connector.name }} AI workflow · DevOperator{% endblock %}
 {% block body %}
 <main class="connector-page">
-  <a href="{{ url_for('dashboard', connector_id=connector.id) }}" class="back-link">← Back to {{ connector.name }}</a>
+  <a href="{{ url_for('dashboard', connector_id=connector.id, flow_id=workflow.flow_id if workflow.flow_id != 'new' else none) }}" class="back-link">← Back to {{ connector.name }}</a>
   <section class="connector-card" aria-labelledby="workflow-title">
-    <h1 id="workflow-title">{{ connector.name }} AI workflow</h1>
+    <h1 id="workflow-title">{% if metadata.kind == 'docker_ssh' %}{{ 'Create flow' if workflow.flow_id == 'new' else 'Edit flow' }} · {{ workflow.name or connector.name }}{% else %}{{ connector.name }} AI workflow{% endif %}</h1>
     <p>{{ metadata.environment|capitalize }} · {{ 'Docker VM' if metadata.kind == 'docker_ssh' else 'Airflow' }}</p>
     {% if error %}<p class="error-message" role="alert">{{ error }}</p>{% endif %}
     {% if saved %}<p role="status">Workflow settings saved.</p>{% endif %}
@@ -15,13 +15,39 @@
     {% else %}
     <p>Investigations are paused or unavailable under the current connector and environment settings.</p>
     {% endif %}
-    <form method="post">
+    {% if flows and metadata.kind == 'docker_ssh' %}
+    <nav class="flow-links" aria-label="Investigation flows">
+      {% for flow in flows %}<a href="{{ url_for('connector_ai', connector_id=connector.id, flow_id=flow.flow_id) }}" {% if workflow.flow_id == flow.flow_id %}aria-current="page"{% endif %}>{{ flow.name }}</a>{% endfor %}
+      <a href="{{ url_for('connector_ai', connector_id=connector.id, flow_id='new') }}">Create flow</a>
+    </nav>
+    {% endif %}
+    <form method="post" id="workflow-settings">
+      <input type="hidden" name="flow_id" value="{{ workflow.flow_id or 'default' }}">
+      {% if metadata.kind == 'docker_ssh' %}
+      <fieldset class="provider-fields">
+        <legend>Flow scope</legend>
+        <label for="flow-name">Flow name</label>
+        <input id="flow-name" name="name" value="{{ workflow.name }}" maxlength="100" required>
+        <label for="flow-environment">Environment</label>
+        <select id="flow-environment" name="environment" required>
+          {% for env in flow_environments %}<option value="{{ env }}" {% if env == (workflow.environment or metadata.environment) %}selected{% endif %}>{{ env|capitalize }}</option>{% endfor %}
+        </select>
+        <label for="flow-project">Container scope</label>
+        <select id="flow-project" name="project" required>
+          {% if workflow.flow_id == 'new' %}<option value="" selected disabled>Choose a scope</option>{% endif %}
+          <option value="__unassigned__" {% if workflow.flow_id != 'new' and not workflow.project %}selected{% endif %}>Unassigned projects and standalone containers</option>
+          {% if workflow.project and workflow.project not in projects %}<option value="{{ workflow.project }}" selected>{{ workflow.project }} (unavailable)</option>{% endif %}
+          {% for project in projects %}<option value="{{ project }}" {% if project == workflow.project %}selected{% endif %}>{{ project }}</option>{% endfor %}
+        </select>
+      </fieldset>
+      {% endif %}
       <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <input type="hidden" name="flow_revision" value="{{ workflow.revision }}">
       <input type="hidden" name="policy_revision" value="{{ policy_revision }}">
       <input type="hidden" name="log_connection_revision" value="{{ log_connection_revision }}">
       <fieldset class="provider-fields">
         <legend>Queue and model</legend>
-        <label><input type="checkbox" name="paused" value="1" {% if workflow.paused %}checked{% endif %}> Pause investigations for this connector</label>
+        <label><input type="checkbox" name="paused" value="1" {% if workflow.paused %}checked{% endif %}> Pause investigations for this flow</label>
         <label for="connector-model">HolmesGPT model</label>
         <select id="connector-model" name="model">
           <option value="">Use global default ({{ default_model }})</option>
@@ -36,29 +62,44 @@
       {% if metadata.kind == 'docker_ssh' %}
       <fieldset class="provider-fields">
         <legend>Docker evidence</legend>
-        <p id="log-help">Select up to five containers. With no selection, HolmesGPT receives inventory only. Saving approves sharing redacted excerpts with the named model through {{ endpoint or 'the selected HolmesGPT service' }}.</p>
+        <p id="log-help">Approve logs from up to 50 containers. With no selection, HolmesGPT receives inventory only. Saving approves sharing redacted excerpts with the named model through {{ endpoint or 'the selected HolmesGPT service' }}.</p>
         {% if not log_ready %}<p>Scoped logs require a verified managed SSH password connection and bundled HolmesGPT.</p>{% endif %}
         {% if log_stale %}<p role="status">The connection or model changed. Review this scope before saving it again.</p>{% endif %}
         {% if container_choices or unavailable_containers %}
+        {% if projects %}
+        <div class="project-actions" data-project-picker hidden>
+          <button class="button" type="button" data-select-project>Select project containers</button>
+        </div>
+        {% endif %}
+        <small id="log-selection-count" role="status"></small>
         <div class="container-picker" role="group" aria-label="Docker containers" aria-describedby="log-help">
           {% for name in container_choices %}
-          <label><input type="checkbox" name="log_container" value="{{ name }}" {% if name in workflow.log_containers %}checked{% endif %}> {{ name }}</label>
+          <label><input type="checkbox" name="log_container" value="{{ name }}" data-project="{{ (container_projects or {}).get(name, '') }}" data-assigned="{{ 1 if container_projects.get(name) in assigned else 0 }}" {% if name in workflow.log_containers %}checked{% endif %}> {{ name }}{% if (container_projects or {}).get(name) %} <small>{{ container_projects[name] }}</small>{% endif %}</label>
           {% endfor %}
           {% for name in unavailable_containers %}
-          <label><input type="checkbox" name="log_container" value="{{ name }}" checked> {{ name }} <small>Previously selected · unavailable</small></label>
+          <label><input type="checkbox" name="log_container" value="{{ name }}" data-project="{{ workflow.project or '' }}" checked> {{ name }} <small>Previously selected · unavailable</small></label>
           {% endfor %}
         </div>
         {% endif %}
         {% if not container_choices %}
-        <p>Refresh Docker inventory from the <a href="{{ url_for('dashboard', connector_id=connector.id) }}">connector dashboard</a> to see available containers.</p>
+        <p>Refresh Docker inventory from the <a href="{{ url_for('dashboard', connector_id=connector.id, flow_id=workflow.flow_id if workflow.flow_id != 'new' else none) }}">connector dashboard</a> to see available containers.</p>
         {% endif %}
         <div class="connector-fields">
           <div><label for="log-minutes">Lookback in minutes</label><input id="log-minutes" type="number" name="log_minutes" min="1" max="60" value="{{ workflow.log_minutes }}" required></div>
-          <div><label for="log-lines">Total log lines across containers</label><input id="log-lines" type="number" name="log_lines" min="1" max="200" value="{{ workflow.log_lines }}" required></div>
+          <div><label for="per-container-lines">Lines per container</label>
+            <select name="per_container_lines" id="per-container-lines">
+              {% if not workflow.per_container_lines and workflow.flow_id != 'new' %}<option value="" selected>Keep shared budget ({{ workflow.log_lines }} lines total)</option>{% endif %}
+              {% for lines in (100, 250, 500) %}<option value="{{ lines }}" {% if workflow.per_container_lines == lines %}selected{% endif %}>{{ lines }}</option>{% endfor %}
+            </select>
+            <input type="hidden" name="log_lines" value="{{ workflow.log_lines or 200 }}">
+          </div>
         </div>
+        <p>Each investigation can collect up to 5,000 lines in total. Review the allocation for each container in the preview.</p>
       </fieldset>
       {% endif %}
-      <div class="form-actions"><button class="button" type="submit">Save workflow</button></div>
+      <div class="form-actions"><button class="button" type="submit">Save workflow</button>
+        {% if metadata.kind == 'docker_ssh' and workflow.flow_id != 'new' %}<a class="button" href="{{ url_for('delete_flow', connector_id=connector.id, flow_id=workflow.flow_id) }}">Delete flow</a>{% endif %}
+      </div>
     </form>
     <h2>Findings and recovery</h2>
     <p>Open the investigation activity on the connector to inspect evidence and findings. Recovery uses the separate runbook approval flow.</p>

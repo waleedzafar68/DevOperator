@@ -26,6 +26,12 @@ class ConnectorFixture:
         }
         self.client = self.signed_in_client()
 
+    def seed_legacy_flow(self, path):
+        from devoperator.investigation import InvestigationStore
+        registry = self.client.application.extensions['connector_services']['registry']
+        InvestigationStore(registry).save_settings(int(path.rsplit('/', 1)[1]), paused=False, model='',
+                                                   log_containers=[], log_minutes=15, log_lines=200)
+
     def signed_in_client(self):
         client = create_app(self.config).test_client()
         client.get('/login')

@@ -39,6 +39,12 @@
 .ai-failure { color: #8a3126; background: #fceae6; }
 .ai-model-list { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .5rem; }
 .ai-model-list code { padding: .12rem .32rem; border-radius: 4px; color: #153f36; background: #fff; }
+.ai-provider-panel { border-top: 1px solid var(--border); padding: .8rem 0; }
+.ai-provider-panel:first-of-type { margin-top: .9rem; }
+.ai-provider-panel summary { cursor: pointer; }
+.ai-provider-panel summary span { margin-left: .65rem; color: var(--muted); font-size: .82rem; }
+.ai-provider-panel > p { margin-top: .65rem; color: var(--muted); font-size: .85rem; }
+.ai-provider-panel .ai-form-footer { flex-wrap: wrap; gap: .6rem; }
 .ai-flow {
   container-type: inline-size;
   display: grid;
@@ -99,3 +105,10 @@
   .ai-flow-detail { grid-template-columns: minmax(0, 1fr); gap: .35rem; }
   .ai-flow-detail > div { grid-template-columns: auto 1fr; gap: .5rem; align-items: baseline; }
 }
+
+.env-policy { table-layout: fixed; min-width: 0; width: 100%; }
+.env-policy th, .env-policy td { padding: .5rem .3rem; white-space: normal; word-wrap: break-word; }
+.env-policy thead th { font-size: .76rem; }
+.env-policy tbody th { font-size: .85rem; }
+.env-policy :is(th,td):not(:first-child) { text-align: center; }
+.env-policy input { width: 1.05rem; height: 1.05rem; accent-color: #1a6652; }

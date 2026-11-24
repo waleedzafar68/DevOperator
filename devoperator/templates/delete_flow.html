@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+{% block title %}Delete {{ workflow.name }} · {{ connector.name }}{% endblock %}
+{% block body %}
+<main class="connector-page">
+  <section class="connector-card">
+    <h1>Delete {{ workflow.name }}?</h1>
+    <p>{{ connector.name }} · {{ (workflow.environment or metadata.environment)|capitalize }} · <code>{{ workflow.project or 'Unassigned projects and standalone containers' }}</code></p>
+    {% if error %}<p class="error-message" role="alert">{{ error }}</p>{% endif %}
+    <p>This removes the flow configuration. Existing investigation links keep their usual retention period.</p>
+    {% if workflow.project %}<p>If an unassigned scope exists, it will include this project once its last project-specific flow is removed.</p>{% endif %}
+    <form method="post" class="form-actions">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <input type="hidden" name="flow_id" value="{{ workflow.flow_id }}">
+      <input type="hidden" name="flow_revision" value="{{ workflow.revision }}">
+      <input type="hidden" name="connector_revision" value="{{ metadata.revision }}">
+      <a class="button" href="{{ url_for('dashboard', connector_id=connector.id, flow_id=workflow.flow_id) }}">Cancel</a>
+      <button class="button" type="submit">Confirm deletion</button>
+    </form>
+  </section>
+</main>
+{% endblock %}

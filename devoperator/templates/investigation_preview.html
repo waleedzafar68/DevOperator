@@ -1,0 +1,29 @@
+{% extends 'base.html' %}
+{% block title %}Review investigation · {{ connector.name }} · DevOperator{% endblock %}
+{% block body %}
+<main class="connector-page investigation-page">
+  <a class="back-link" href="{{ url_for('dashboard', connector_id=connector.id, flow_id=workflow.flow_id) }}">← Back to inventory</a>
+  <section class="connector-card">
+    <h1>Review investigation</h1>
+    <p><strong>{{ connector.name }}</strong>{% if target %} · {{ target }}{% endif %}</p>
+    <dl>
+      {% if workflow.name %}<dt>Flow</dt><dd>{{ workflow.name }}{% if workflow.environment %} · {{ workflow.environment }}{% endif %}{% if workflow.project %} · {{ workflow.project }}{% endif %}</dd>{% endif %}
+      <dt>Model</dt><dd>{{ model }}</dd>
+      <dt>HolmesGPT endpoint</dt><dd>{{ endpoint }}</dd>
+      <dt>Inventory observed</dt><dd><time>{{ rows_observed }}</time></dd>
+      <dt>Docker logs</dt><dd>{% if logs %}Last {{ workflow.log_minutes }} minutes, up to {{ log_lines }} lines total across {{ logs|length }} approved container{{ 's' if logs|length != 1 }}.{% else %}Inventory only. No Docker logs will be collected.{% endif %}</dd>
+    </dl>
+    <h2>Selected containers</h2>
+    <ul>{% for row in rows %}
+      <li><strong>{{ row.name }}</strong> <code>{{ row.id[:12] }}</code> · {% if row.name in logs %}Inventory and logs{% if line_limits %} · up to {{ line_limits[row.name] }} lines{% endif %}{% else %}Inventory only{% endif %}</li>
+    {% else %}<li>The connector inventory is empty.</li>{% endfor %}</ul>
+    <form method="post" action="{{ url_for('investigate_connector', connector_id=connector.id, flow_id=workflow.flow_id) }}">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <input type="hidden" name="flow_id" value="{{ workflow.flow_id or 'default' }}">
+      <input type="hidden" name="preview" value="{{ preview }}">
+      {% if logs %}<label><input type="checkbox" name="inventory_only" value="1"> Use inventory only and skip Docker logs</label>{% endif %}
+      <button class="button" type="submit">Confirm investigation</button>
+    </form>
+  </section>
+</main>
+{% endblock %}

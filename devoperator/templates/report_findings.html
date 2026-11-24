@@ -1,0 +1,5 @@
+<h2>{{ record.name }}</h2>
+<p>{{ environment }} · Flow <strong>{{ run.flow_name or run.flow_id }}</strong></p>
+<p>Run <code>{{ run.id }}</code> · Finished <time datetime="{{ run.finished_at }}">{{ run.finished_at }}</time></p>
+<h3>Findings</h3>
+<div class="investigation-summary">{{ run.summary|findings_html }}</div>

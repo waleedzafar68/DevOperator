@@ -1,0 +1,38 @@
+        <div {% if dedicated_run %}data-run-detail{% endif %} {% if investigation.status in ['queued', 'running'] %}data-investigation-feed="{{ url_for('investigation_activity', connector_id=active.id, run=investigation.id, activity_only='1', flow_id=investigation.flow_id or none) }}"{% endif %}>
+          <p role="status" data-run-status>{{ investigation.status|capitalize }}</p>
+          <ol class="run-steps" aria-label="Investigation workflow">
+            {% for step in investigation|workflow_steps %}
+            <li><strong>{{ step.label }}</strong><span data-step-state="{{ step.state }}">{{ step.state }}</span></li>
+            {% endfor %}
+          </ol>
+          {% if dedicated_run %}{% include 'investigation_steering.html' %}{% endif %}
+          <h3>Findings</h3>
+          {% if investigation.expired %}<p>Findings and evidence expired after one hour.</p>
+          {% elif not investigation.summary %}<p data-pending-finding>{{ 'No finding was returned.' if investigation.status == 'failed' else 'Awaiting findings.' }}</p>{% endif %}
+          <div class="investigation-summary" data-run-summary {% if not investigation.summary %}hidden{% endif %}>{{ investigation.summary|findings_html }}</div>
+          <p class="error-message" role="alert" data-run-error {% if not investigation.error %}hidden{% endif %}>{{ investigation.error or '' }}</p>
+          <h3>Activity</h3>
+          <ol class="investigation-activity" data-run-events>
+            {% for event in investigation.activity %}
+            <li><time datetime="{{ event.at }}">{{ event.at[11:19] }} UTC</time> <span>{{ event.message }}</span></li>
+            {% endfor %}
+          </ol>
+          <details {% if not investigation.evidence %}hidden{% endif %} data-run-evidence>
+            <summary>Inspect evidence</summary>
+            {% set logs = investigation.evidence.logs if investigation.evidence else none %}
+            <div data-run-logs {% if not logs %}hidden{% endif %}>
+              <h4>Docker log excerpts for HolmesGPT</h4>
+              <p data-excerpt-status>{% if investigation.submission_state == 'received' %}HolmesGPT returned a response to the request containing these exact excerpts.{% elif investigation.submission_state == 'attempted' %}These excerpts were prepared for the request. Delivery is unconfirmed.{% elif investigation.submission_state == 'prepared' %}These excerpts have not been submitted.{% else %}These are the excerpts recorded for this investigation.{% endif %}</p>
+              <div data-log-results>
+                {% for log in logs or [] %}
+                <h5>{{ log.container }}{% if log.status == 'collected' %} · {{ log.lines|length }} excerpt lines{% endif %}</h5>
+                <pre class="investigation-evidence">{{ (log.lines|join('\n') or 'No log lines were returned in this window.') if log.status == 'collected' else log.reason }}</pre>
+                {% endfor %}
+              </div>
+            </div>
+            <details>
+              <summary>Evidence details</summary>
+              <pre class="investigation-evidence" data-evidence-json>{{ investigation.evidence|tojson(indent=2) if investigation.evidence else '' }}</pre>
+            </details>
+          </details>
+        </div>
