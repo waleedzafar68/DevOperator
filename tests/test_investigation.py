@@ -61,7 +61,7 @@ class InvestigationTests(unittest.TestCase):
         identity = '1' * 64
         self.snapshot['inventory']['containers'].append({'id': identity, 'name': 'orders'})
         settings = self.store.save_settings(self.connector, paused=False, model='ops-model',
-                                            log_container='orders', log_minutes='15', log_lines='200')
+                                            log_containers=['orders'], log_minutes='15', log_lines='200')
         result = self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot, settings=settings)
         client = Mock(model='ops-model')
         collect = Mock(return_value={'status': 'collected', 'lines': ['2026-11-24T00:00:00Z timeout']})
@@ -84,7 +84,7 @@ class InvestigationTests(unittest.TestCase):
     def test_settings_reject_unbounded_log_collection(self):
         with self.assertRaises(ValueError):
             self.store.save_settings(self.connector, paused=False, model='',
-                                     log_container='orders', log_minutes='61', log_lines='200')
+                                     log_containers=['orders'], log_minutes='61', log_lines='200')
 
     def test_docker_logs_bound_the_command_and_redact_sensitive_lines(self):
         identity = 'a' * 64
@@ -113,7 +113,7 @@ class InvestigationTests(unittest.TestCase):
     def test_changed_log_destination_keeps_logs_out_of_worker_and_model(self):
         self.snapshot['inventory']['containers'].append({'id': '1' * 64, 'name': 'orders'})
         settings = self.store.save_settings(self.connector, paused=False, model='',
-                                            log_container='orders', log_minutes=15, log_lines=200,
+                                            log_containers=['orders'], log_minutes=15, log_lines=200,
                                             log_destination='previous')
         self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot,
                            settings=settings, log_destination='current')
@@ -133,7 +133,7 @@ class InvestigationTests(unittest.TestCase):
             {'id': 'c' * 64, 'name': 'unapproved'},
         ])
         settings = self.store.save_settings(self.connector, paused=False, model='', log_minutes=15, log_lines=200,
-                                            log_container='web, worker\nmissing, web')
+                                            log_containers=['web', 'worker', 'missing', 'web'])
         self.assertEqual(self.store.settings(self.connector)['log_containers'], ['web', 'worker', 'missing'])
         self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot, settings=settings)
         client = Mock(model='')

@@ -81,7 +81,7 @@ class PostgresRegistryTests(unittest.TestCase):
         operations = ConnectorOperations(self.registry)
         metadata = operations.save_metadata(connector, kind='docker_ssh')
         store = InvestigationStore(self.registry)
-        workflow = store.save_settings(connector, paused=False, model='ops', log_container='',
+        workflow = store.save_settings(connector, paused=False, model='ops', log_containers=[],
                                        log_minutes=15, log_lines=200, metadata_revision=metadata['revision'])
         snapshot = {'status': 'healthy', 'last_success': datetime.now(timezone.utc).isoformat(),
                     'inventory': {'containers': []}}

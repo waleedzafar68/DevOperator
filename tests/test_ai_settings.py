@@ -107,15 +107,21 @@ class AISettingsTests(ConnectorFixture, TestCase):
         connection = registry.managed(connector_id)
         self.assertTrue(registry.trust_host(connection, 'fixture-fingerprint', 'fixture-pinned-key'))
         page = self.client.get(path + '/ai').get_data(as_text=True)
+        self.assertIn('Refresh Docker inventory', page)
         form = {field: re.search(f'name="{field}" value="([^"]*)"', page)[1]
                 for field in ('policy_revision', 'log_connection_revision')}
-        self.assertEqual(self.submit(path + '/ai', **form, log_container='workload').status_code, 303)
+        self.assertEqual(self.submit(path + '/ai', **form, log_container='workload').status_code, 400)
         identity = 'a' * 64
         ops.enqueue(connector_id)
         self.assertTrue(ops.finish(ops.claim(), inventory={'containers': [
             {'id': identity, 'name': 'workload', 'state': 'running', 'health': 'unhealthy'},
             {'id': 'b' * 64, 'name': 'unrelated', 'state': 'running', 'health': None},
         ]}))
+        page = self.client.get(path + '/ai').get_data(as_text=True)
+        self.assertRegex(page, r'type="checkbox" name="log_container" value="workload"')
+        self.assertRegex(page, r'type="checkbox" name="log_container" value="unrelated"')
+        self.assertEqual(self.submit(path + '/ai', **form, log_container='workload, unrelated').status_code, 400)
+        self.assertEqual(self.submit(path + '/ai', **form, log_container=['workload']).status_code, 303)
         ssh.return_value = (b'2 0 false\n2026-11-24T01:00:00Z repeated timeouts\n'
                             b'2026-11-24T01:00:01Z POSTGRES_PASSWORD=local-credential-42\n'
                             b'2026-11-24T01:00:02Z echoed fixture-passphrase\n')

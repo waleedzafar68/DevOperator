@@ -20,7 +20,7 @@ from .ai_settings import AISettings, PROVIDERS as AI_PROVIDERS
 from .connectors import ConnectorRegistry, DuplicateConnectorName, PostgresConnectorRegistry, database_url
 from .docker import DemoDocker, InventoryUnavailable, SshDocker
 from .identity import configure_identity
-from .investigation import BUNDLED_HOLMES_URL, InvestigationStore, InvestigationUnavailable, run_next
+from .investigation import BUNDLED_HOLMES_URL, InvestigationStore, InvestigationUnavailable, log_container_names, run_next
 from .network import approved_ssh
 from .operations import ConnectorOperations
 from .providers import CONNECTOR_TYPES, ProviderUnavailable, validate_airflow_endpoint, validate_airflow_token
@@ -534,24 +534,36 @@ def create_app(config=None):
         workflow = investigations.settings(connector_id)
         connection = registry.managed(connector_id) if metadata['kind'] == 'docker_ssh' else None
         aliases = model_aliases(policy)
+        log_ready = log_capable(policy, connection)
+        choices = log_container_names(operations.snapshot(connector_id)) if log_ready else ()
+        saved_containers = workflow['log_containers']
+        saved_scope_current = (
+            log_ready and connection['revision'] == workflow['log_connection']
+            and log_destination(policy, workflow['model']) == workflow['log_destination']
+        )
         error = None
         if request.method == 'POST':
             require_csrf()
             model = request.form.get('model', '').strip()
-            log_container = request.form.get('log_container', '').strip()
+            selected = request.form.getlist('log_container')
             try:
                 if model and model not in aliases:
                     raise ValueError('Choose a model from the current HolmesGPT model catalog.')
-                if log_container:
-                    if not log_capable(policy, connection):
+                if selected:
+                    if not log_ready:
                         raise ValueError('Scoped logs require a verified managed SSH password connection and bundled HolmesGPT.')
                     if not model and not policy['model']:
                         raise ValueError('Select a named HolmesGPT model before enabling scoped logs.')
                     if (request.form.get('policy_revision') != policy['revision']
                             or request.form.get('log_connection_revision') != connection['revision']):
                         raise ValueError('HolmesGPT or the SSH connection changed. Review the workflow before saving.')
+                    permitted = set(choices)
+                    if saved_scope_current and log_destination(policy, model) == workflow['log_destination']:
+                        permitted.update(saved_containers)
+                    if not set(selected).issubset(permitted):
+                        raise ValueError('Select containers from this connector’s current Docker inventory.')
                 investigations.save_settings(
-                    connector_id, paused=request.form.get('paused') == '1', model=model, log_container=log_container,
+                    connector_id, paused=request.form.get('paused') == '1', model=model, log_containers=selected,
                     log_minutes=request.form.get('log_minutes', '15'), log_lines=request.form.get('log_lines', '200'),
                     log_connection=connection['revision'] if connection else '',
                     log_destination=log_destination(policy, model), metadata_revision=metadata['revision'],
@@ -567,10 +579,8 @@ def create_app(config=None):
             available=connector_ai_available(metadata, policy, workflow),
             endpoint=policy['endpoint'], policy_revision=policy['revision'],
             log_connection_revision=connection['revision'] if connection else '',
-            log_ready=log_capable(policy, connection),
-            log_stale=bool(workflow['log_containers'] and not (log_capable(policy, connection)
-                           and connection['revision'] == workflow['log_connection']
-                           and log_destination(policy, workflow['model']) == workflow['log_destination'])),
+            log_ready=log_ready, log_stale=bool(saved_containers and not saved_scope_current),
+            container_choices=choices, unavailable_containers=[name for name in saved_containers if name not in choices],
             error=error, saved=request.args.get('saved') == '1',
         ), 400 if error else 200
 

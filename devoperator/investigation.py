@@ -29,6 +29,7 @@ BUNDLED_HOLMES_URL = 'http://holmes:5050'
 STATES = ('created', 'running', 'paused', 'restarting', 'removing', 'exited', 'dead')
 HEALTH = ('healthy', 'unhealthy', 'starting')
 CONTAINER_ID = re.compile(r'[a-fA-F0-9]{12,64}')
+FULL_CONTAINER_ID = re.compile(r'[a-f0-9]{64}')
 AI_DEFAULTS = {
     'revision': '', 'paused': False, 'model': '', 'log_containers': [],
     'log_minutes': 15, 'log_lines': 200, 'log_connection': '', 'log_destination': '',
@@ -50,7 +51,7 @@ def _event(stage, message):
     return {'stage': stage, 'message': message, 'at': _iso(time())}
 
 
-def _snapshot_payload(connector_id, snapshot, now):
+def _fresh_inventory(snapshot, now):
     try:
         observed = datetime.fromisoformat(snapshot['last_success'])
         rows = snapshot['inventory']['containers']
@@ -65,6 +66,26 @@ def _snapshot_payload(connector_id, snapshot, now):
     age = now - observed.timestamp()
     if not -5 <= age < FRESH_SECONDS:
         raise ValueError('Run a fresh Docker inventory check before requesting an investigation.')
+    return observed, rows
+
+
+def log_container_names(snapshot):
+    try:
+        _, rows = _fresh_inventory(snapshot, time())
+    except ValueError:
+        return ()
+    named = [row for row in rows if isinstance(row, dict)
+             and isinstance(row.get('name'), str) and LOG_CONTAINER_NAME.fullmatch(row['name'])]
+    counts = Counter(row['name'] for row in named)
+    return tuple(sorted(
+        (row['name'] for row in named if counts[row['name']] == 1
+         and isinstance(row.get('id'), str) and FULL_CONTAINER_ID.fullmatch(row['id'])),
+        key=str.casefold,
+    ))
+
+
+def _snapshot_payload(connector_id, snapshot, now):
+    observed, rows = _fresh_inventory(snapshot, now)
     states, health_counts = Counter(), Counter()
     sample = []
     for row in rows:
@@ -157,13 +178,13 @@ class InvestigationStore:
             saved.setdefault('log_containers', [previous])
         return {**AI_DEFAULTS, **saved}
 
-    def save_settings(self, connector_id, *, paused, model, log_container, log_minutes, log_lines,
+    def save_settings(self, connector_id, *, paused, model, log_containers, log_minutes, log_lines,
                       log_connection='', log_destination='', metadata_revision=None):
         if model and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}', model):
             raise ValueError('Choose a valid HolmesGPT model alias.')
-        containers = list(dict.fromkeys(re.findall(r'[^,\s]+', log_container)))
+        containers = list(dict.fromkeys(log_containers))
         if len(containers) > 5 or any(not LOG_CONTAINER_NAME.fullmatch(name) for name in containers):
-            raise ValueError('Enter up to five exact Docker container names, separated by commas or newlines.')
+            raise ValueError('Select up to five Docker containers from this connector.')
         try:
             minutes, lines = int(log_minutes), int(log_lines)
             if not (1 <= minutes <= 60 and max(1, len(containers)) <= lines <= 200):
@@ -228,7 +249,7 @@ class InvestigationStore:
                            if isinstance(row, dict) and row.get('name') == name]
                 identity = matches[0] if len(matches) == 1 else None
                 scopes.append({
-                    'id': identity if isinstance(identity, str) and re.fullmatch(r'[a-f0-9]{64}', identity) else None,
+                    'id': identity if isinstance(identity, str) and FULL_CONTAINER_ID.fullmatch(identity) else None,
                     'container': name, 'minutes': settings['log_minutes'],
                     'limit': line_limit + int(index < extra_lines), 'connection': settings['log_connection'],
                     'approved': log_destination is None or settings['log_destination'] == log_destination,

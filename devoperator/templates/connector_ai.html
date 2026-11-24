@@ -36,11 +36,22 @@
       {% if metadata.kind == 'docker_ssh' %}
       <fieldset class="provider-fields">
         <legend>Docker evidence</legend>
-        <p id="log-help">Enter up to five exact container names, one per line or separated by commas. Leave this blank for inventory only. Saving approves sharing redacted excerpts with the named model through {{ endpoint or 'the selected HolmesGPT service' }}.</p>
+        <p id="log-help">Select up to five containers. With no selection, HolmesGPT receives inventory only. Saving approves sharing redacted excerpts with the named model through {{ endpoint or 'the selected HolmesGPT service' }}.</p>
         {% if not log_ready %}<p>Scoped logs require a verified managed SSH password connection and bundled HolmesGPT.</p>{% endif %}
         {% if log_stale %}<p role="status">The connection or model changed. Review this scope before saving it again.</p>{% endif %}
-        <label for="log-container">Container names</label>
-        <textarea id="log-container" name="log_container" rows="3" maxlength="660" aria-describedby="log-help" placeholder="orders-api&#10;orders-worker" {% if not log_ready and not workflow.log_containers %}disabled{% endif %}>{{ workflow.log_containers|join('\n') }}</textarea>
+        {% if container_choices or unavailable_containers %}
+        <div class="container-picker" role="group" aria-label="Docker containers" aria-describedby="log-help">
+          {% for name in container_choices %}
+          <label><input type="checkbox" name="log_container" value="{{ name }}" {% if name in workflow.log_containers %}checked{% endif %}> {{ name }}</label>
+          {% endfor %}
+          {% for name in unavailable_containers %}
+          <label><input type="checkbox" name="log_container" value="{{ name }}" checked> {{ name }} <small>Previously selected · unavailable</small></label>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if not container_choices %}
+        <p>Refresh Docker inventory from the <a href="{{ url_for('dashboard', connector_id=connector.id) }}">connector dashboard</a> to see available containers.</p>
+        {% endif %}
         <div class="connector-fields">
           <div><label for="log-minutes">Lookback in minutes</label><input id="log-minutes" type="number" name="log_minutes" min="1" max="60" value="{{ workflow.log_minutes }}" required></div>
           <div><label for="log-lines">Total log lines across containers</label><input id="log-lines" type="number" name="log_lines" min="1" max="200" value="{{ workflow.log_lines }}" required></div>
