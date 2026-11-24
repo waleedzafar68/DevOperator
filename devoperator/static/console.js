@@ -36,7 +36,73 @@ if (connectorKind) {
 }
 
 const pending = document.querySelector('[data-connector-pending]');
-if (pending) window.setTimeout(() => window.location.assign(pending.dataset.connectorPending), 2500);
+const investigation = document.querySelector('[data-investigation-feed]');
+if (pending && !investigation) window.setTimeout(() => window.location.assign(pending.dataset.connectorPending), 2500);
+if (investigation) {
+  let failures = 0;
+  let activityLength = investigation.querySelector('[data-run-events]').childElementCount;
+  const status = investigation.querySelector('[data-run-status]');
+  const updateText = (field, value) => {
+    const element = investigation.querySelector(field);
+    element.textContent = value || '';
+    element.hidden = !value;
+  };
+  const poll = async () => {
+    try {
+      const response = await fetch(investigation.dataset.investigationFeed, {cache: 'no-store'});
+      if ([401, 403, 404].includes(response.status)) {
+        status.textContent = 'This activity is no longer available. Refresh to see the current run.';
+        return;
+      }
+      if (!response.ok) throw new Error('Activity unavailable');
+      const run = await response.json();
+      failures = 0;
+      status.textContent = run.status.charAt(0).toUpperCase() + run.status.slice(1);
+      if (run.activity.length !== activityLength) {
+        const events = investigation.querySelector('[data-run-events]');
+        const items = run.activity.map((entry) => {
+          const item = document.createElement('li');
+          const time = document.createElement('time');
+          time.dateTime = entry.at;
+          time.textContent = `${entry.at.slice(11, 19)} UTC`;
+          const message = document.createElement('span');
+          message.textContent = entry.message;
+          item.append(time, ' ', message);
+          return item;
+        });
+        events.replaceChildren(...items);
+        activityLength = run.activity.length;
+        const evidence = investigation.querySelector('[data-run-evidence]');
+        evidence.hidden = !run.evidence;
+        const logs = run.evidence?.logs;
+        evidence.querySelector('[data-run-logs]').hidden = !logs;
+        if (logs) {
+          evidence.querySelector('[data-log-scope]').textContent = logs.container;
+          evidence.querySelector('[data-log-lines]').textContent = logs.status === 'collected'
+            ? logs.lines.join('\n') || 'No log lines were returned in this window.'
+            : logs.reason;
+        }
+        evidence.querySelector('[data-evidence-json]').textContent = run.evidence ? JSON.stringify(run.evidence, null, 2) : '';
+      }
+      updateText('[data-run-summary]', run.summary);
+      updateText('[data-run-error]', run.error);
+      if (!['queued', 'running'].includes(run.status)) {
+        const button = document.querySelector('[data-run-request] button');
+        if (button) button.disabled = false;
+        return;
+      }
+    } catch {
+      failures += 1;
+      status.textContent = 'Live activity is temporarily unavailable.';
+      if (failures >= 3) {
+        status.textContent = 'Live activity is unavailable. Refresh to try again.';
+        return;
+      }
+    }
+    window.setTimeout(poll, 2000);
+  };
+  window.setTimeout(poll, 1000);
+}
 
 const authentication = document.querySelector('#auth-method');
 if (authentication) {

@@ -1,19 +1,71 @@
 import json
 import re
 import subprocess
+import unicodedata
 
 
 INVENTORY_COMMAND = (
-    "docker container ls --all --format '{"
+    "docker container ls --all --no-trunc --format '{"
     '"ID":{{json .ID}},"Names":{{json .Names}},"Image":{{json .Image}},'
     '"State":{{json .State}},"Status":{{json .Status}},"Ports":{{json .Ports}},'
     '"Project":{{json (.Label "com.docker.compose.project")}},'
     """"Service":{{json (.Label "com.docker.compose.service")}}}'"""
 )
+MAX_LOG_OUTPUT = 64 * 1024
+LOG_CONTAINER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
+SENSITIVE_LOG_LINE = re.compile(
+    r'(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,40}[_-]){0,8}(?:password|passwd|secret|(?:api|access|private|client)[ _-]?key|'
+    r'(?:access|refresh|auth|session)[ _-]?token|token|authorization|cookie|'
+    r'database[ _-]?url|dsn|connection[ _-]?string)["\x27]?\s*[:=]'
+    r'|\b(?:bearer|basic)\s+\S+|[a-z][a-z0-9+.-]*://[^/\s@]+@'
+    r'|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b'
+)
+KEY_BLOCK = re.compile(r'-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|\Z)')
 
 
 class InventoryUnavailable(Exception):
     pass
+
+
+def evidence_command(identity, name, start, end, limit):
+    if (not re.fullmatch(r'[a-f0-9]{64}', identity) or not LOG_CONTAINER_NAME.fullmatch(name)
+            or not all(type(value) is int for value in (start, end, limit))
+            or not 0 < end - start <= 3600 or start < 0 or not 1 <= limit <= 200):
+        raise ValueError('Invalid Docker evidence scope.')
+    return (
+        f"""test "$(docker container inspect --format '{{{{.Name}}}}' {identity})" = '/{name}' && """
+        "docker container inspect --format '{{.RestartCount}} {{.State.ExitCode}} {{.State.OOMKilled}}' "
+        f"{identity} && docker container logs --since {start} --until {end} --tail {limit} --timestamps {identity} 2>&1"
+    )
+
+
+def parse_evidence(output, limit, credential=b''):
+    header, _, body = output.partition(b'\n')
+    counts = re.fullmatch(rb'(\d{1,10}) (\d{1,10}) (true|false)\r?', header)
+    if not counts:
+        raise InventoryUnavailable('Docker did not return valid runtime evidence.')
+    if credential:
+        body = body.replace(credential, b'[redacted]')
+    source = body.decode('utf-8', errors='replace')
+    source = ''.join(char for char in source if char in '\n\t' or unicodedata.category(char)[0] != 'C')
+    source = KEY_BLOCK.sub('[private key redacted]', source)
+    lines = []
+    remaining = 12000
+    for raw in reversed(source.splitlines()[-limit:]):
+        if not raw.strip():
+            continue
+        if SENSITIVE_LOG_LINE.search(raw):
+            timestamp = re.match(r'^\d{4}-\d\d-\d\dT[0-9:.+-]+Z? ', raw)
+            raw = (timestamp[0] if timestamp else '') + '[sensitive log line redacted]'
+        line = raw[:600]
+        if len(line) > remaining:
+            break
+        lines.append(line)
+        remaining -= len(line)
+    return {
+        'status': 'collected', 'restart_count': int(counts[1]), 'exit_code': int(counts[2]),
+        'oom_killed': counts[3] == b'true', 'lines': list(reversed(lines)),
+    }
 
 
 class SshDocker:

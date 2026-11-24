@@ -16,7 +16,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .docker import INVENTORY_COMMAND, InventoryUnavailable, parse_inventory
+from .docker import INVENTORY_COMMAND, MAX_LOG_OUTPUT, InventoryUnavailable, evidence_command, parse_evidence, parse_inventory
 
 
 IDENTITY_FIELDS = ('host', 'port', 'username')
@@ -151,11 +151,7 @@ def discover_host_key(settings):
 
 def inventory(settings, host_key, key_path):
     using_password = settings['auth_method'] == 'password'
-    field = 'sealed_password' if using_password else 'private_key'
-    try:
-        credential = cipher(key_path).decrypt(settings[field].encode())
-    except (OSError, ValueError, InvalidToken) as error:
-        raise InventoryUnavailable('The SSH credential could not be read. Contact the DevOperator administrator.') from error
+    credential = _credential(settings, key_path, using_password)
     output = (
         password_inventory(settings, host_key, credential.decode())
         if using_password else key_inventory(settings, host_key, credential)
@@ -164,6 +160,25 @@ def inventory(settings, host_key, key_path):
         return parse_inventory(output)
     except (ValueError, TypeError, KeyError) as error:
         raise InventoryUnavailable('SSH authenticated, but the VM returned invalid Docker inventory data.') from error
+
+
+def _credential(settings, key_path, using_password):
+    field = 'sealed_password' if using_password else 'private_key'
+    try:
+        return cipher(key_path).decrypt(settings[field].encode())
+    except (AttributeError, KeyError, OSError, ValueError, InvalidToken) as error:
+        raise InventoryUnavailable('The SSH credential could not be read. Contact the DevOperator administrator.') from error
+
+
+def docker_evidence(settings, host_key, key_path, identity, name, start, end, limit):
+    command = evidence_command(identity, name, start, end, limit)
+    if settings['auth_method'] != 'password':
+        raise InventoryUnavailable('Scoped Docker logs require a managed SSH password connection.')
+    credential = _credential(settings, key_path, True)
+    output = _pinned_command(
+        settings, host_key, command, password=credential.decode(), max_bytes=MAX_LOG_OUTPUT,
+    )
+    return parse_evidence(output, limit, credential)
 
 
 def key_inventory(settings, host_key, private):
@@ -202,6 +217,10 @@ def key_inventory(settings, host_key, private):
 
 
 def password_inventory(settings, host_key, password):
+    return _pinned_command(settings, host_key, INVENTORY_COMMAND, password=password)
+
+
+def _pinned_command(settings, host_key, command, *, password, max_bytes=MAX_INVENTORY_BYTES):
     host, port = settings['host'], settings['port']
     kind, encoded = host_key.split()
     with paramiko.SSHClient() as client:
@@ -224,16 +243,16 @@ def password_inventory(settings, host_key, password):
         timeout = Timer(10, client.close)
         timeout.start()
         try:
-            _, stdout, _ = client.exec_command(INVENTORY_COMMAND, timeout=5)
+            _, stdout, _ = client.exec_command(command, timeout=5)
             stdout.channel.shutdown_write()
-            return read_channel(stdout.channel)
+            return read_channel(stdout.channel, max_bytes)
         except (OSError, EOFError, paramiko.SSHException) as error:
             raise InventoryUnavailable('SSH authenticated, but the Docker inventory command did not complete.') from error
         finally:
             timeout.cancel()
 
 
-def read_channel(channel):
+def read_channel(channel, max_bytes=MAX_INVENTORY_BYTES):
     output = bytearray()
     size = 0
     deadline = monotonic() + 10
@@ -244,8 +263,8 @@ def read_channel(channel):
             size += len(data)
         if channel.recv_stderr_ready():
             size += len(channel.recv_stderr(65536))
-        if size > MAX_INVENTORY_BYTES:
-            raise InventoryUnavailable('The VM returned more Docker inventory data than this connector can read.')
+        if size > max_bytes:
+            raise InventoryUnavailable('The VM returned more Docker output than this connector can read.')
         if channel.exit_status_ready() and not (channel.recv_ready() or channel.recv_stderr_ready()):
             if channel.recv_exit_status() != 0:
                 raise InventoryUnavailable('SSH authenticated, but the Docker command failed. Check Docker access for the SSH user.')

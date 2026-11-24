@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import os
+import re
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -52,6 +53,86 @@ class AISettingsTests(ConnectorFixture, TestCase):
             self.assertEqual(send.call_args_list[0].args, ('GET', '/api/model'))
             self.assertEqual(send.call_args_list[1].args,
                              ('POST', '/api/investigate', {'context': {}, 'model': 'staging-bedrock'}))
+
+    @patch('devoperator.investigation.HolmesClient.investigate')
+    @patch('devoperator.investigation.HolmesClient.models', return_value=['workload-model'])
+    def test_connector_workflow_applies_model_and_exposes_connector_scoped_activity(self, models, investigate):
+        self.config['BACKGROUND'] = True
+        self.client = self.signed_in_client()
+        self.submit('/settings/holmes', endpoint='https://holmes.example.test')
+        self.submit('/settings/ai', enabled='1', environments=['staging'])
+        self.submit('/settings/holmes/test')
+        services = self.client.application.extensions['connector_services']
+        services['extra_tick']()
+        path = self.submit('/connectors', name='Noodleflow staging').location
+        other = self.submit('/connectors', name='Another workload').location
+        self.assertIn(b'Noodleflow staging AI workflow', self.client.get(path + '/ai').data)
+        self.assertEqual(self.submit(path + '/ai', model='unknown-model').status_code, 400)
+        self.assertEqual(self.submit(path + '/ai', log_container='web').status_code, 400)
+        self.assertEqual(self.submit(path + '/ai', model='workload-model', paused='1').status_code, 303)
+        self.assertEqual(self.submit(path + '/investigate').status_code, 409)
+        self.assertNotIn(b'workload-model" selected', self.client.get(other + '/ai').data)
+        self.assertEqual(self.submit(path + '/ai', model='workload-model').status_code, 303)
+        connector_id = int(path.rsplit('/', 1)[1])
+        ops = services['operations']
+        ops.enqueue(connector_id)
+        self.assertTrue(ops.finish(ops.claim(), inventory={'containers': []}))
+        self.assertEqual(self.submit(path + '/investigate').status_code, 303)
+        endpoint = '/api' + path + '/investigation'
+        self.assertEqual(self.client.application.test_client().get(endpoint).status_code, 401)
+        self.assertEqual(self.client.get('/api' + other + '/investigation').status_code, 404)
+        queued = self.client.get(endpoint).json
+        self.assertEqual(queued['activity'][0]['stage'], 'queue')
+        self.assertIn(b'data-investigation-feed', self.client.get(path).data)
+        investigate.return_value = '<script>findings</script>'
+        self.assertTrue(services['extra_tick']())
+        response = self.client.get(endpoint, query_string={'run': queued['id']})
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.json['status'], 'succeeded')
+        self.assertIn('workload-model', response.json['activity'][-2]['message'])
+        self.assertIn(b'&lt;script&gt;findings', self.client.get(path).data)
+
+    @patch.dict(os.environ, {'DEVOPERATOR_HOLMES_LOCAL': '1', 'DEVOPERATOR_HOLMES_URL': ''})
+    @patch('devoperator.investigation.HolmesClient._request', return_value={'analysis': 'Check [docker-logs].'})
+    @patch('devoperator.managed_ssh._pinned_command')
+    def test_bundled_log_workflow_keeps_raw_credentials_out_of_evidence(self, ssh, request):
+        self.config['BACKGROUND'] = True
+        self.client = self.signed_in_client()
+        self.submit('/settings/ai', enabled='1', model='ops-model', environments=['staging'])
+        path = self.submit('/connectors', name='Managed service', host='node.example.test',
+                           username='observer', auth_method='password', password='fixture-passphrase').location
+        connector_id = int(path.rsplit('/', 1)[1])
+        services = self.client.application.extensions['connector_services']
+        registry, ops = services['registry'], services['operations']
+        connection = registry.managed(connector_id)
+        self.assertTrue(registry.trust_host(connection, 'fixture-fingerprint', 'fixture-pinned-key'))
+        page = self.client.get(path + '/ai').get_data(as_text=True)
+        form = {field: re.search(f'name="{field}" value="([^"]*)"', page)[1]
+                for field in ('policy_revision', 'log_connection_revision')}
+        self.assertEqual(self.submit(path + '/ai', **form, log_container='workload').status_code, 303)
+        identity = 'a' * 64
+        ops.enqueue(connector_id)
+        self.assertTrue(ops.finish(ops.claim(), inventory={'containers': [
+            {'id': identity, 'name': 'workload', 'state': 'running', 'health': 'unhealthy'},
+            {'id': 'b' * 64, 'name': 'unrelated', 'state': 'running', 'health': None},
+        ]}))
+        ssh.return_value = (b'2 0 false\n2026-11-24T01:00:00Z repeated timeouts\n'
+                            b'2026-11-24T01:00:01Z POSTGRES_PASSWORD=local-credential-42\n'
+                            b'2026-11-24T01:00:02Z echoed fixture-passphrase\n')
+        self.assertEqual(self.submit(path + '/investigate').status_code, 303)
+        self.assertTrue(services['extra_tick']())
+        self.assertIn(identity, ssh.call_args.args[2])
+        self.assertNotIn('b' * 64, ssh.call_args.args[2])
+        self.assertEqual(ssh.call_args.kwargs['max_bytes'], 64 * 1024)
+        endpoint = '/api' + path + '/investigation'
+        self.assertEqual(self.client.get(endpoint).json['evidence']['logs']['restart_count'], 2)
+        self.assertEqual(request.call_args.args[:2], ('POST', '/api/chat'))
+        prompt = request.call_args.args[2]['ask']
+        view = self.client.get(path).get_data(as_text=True)
+        for text in (prompt, view):
+            self.assertIn('repeated timeouts', text)
+            self.assertNotIn('local-credential-42', text)
+            self.assertNotIn('fixture-passphrase', text)
 
     def test_bundled_compose_url_is_the_only_http_exception_and_starts_paused(self):
         with patch.dict(os.environ, {'DEVOPERATOR_HOLMES_LOCAL': '1', 'DEVOPERATOR_HOLMES_URL': ''}):

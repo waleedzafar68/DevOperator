@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from devoperator.connectors import ConnectorRegistry
+from devoperator import docker
 from devoperator.investigation import HolmesClient, InvestigationStore, run_next
 
 
@@ -55,6 +56,96 @@ class InvestigationTests(unittest.TestCase):
         self.assertTrue(run_next(self.store, client, lambda connector: None))
         client.investigate.assert_not_called()
         self.assertEqual(self.store.latest(self.connector, self.revision)['status'], 'failed')
+
+    def test_log_evidence_and_activity_are_recorded(self):
+        identity = '1' * 64
+        self.snapshot['inventory']['containers'].append({'id': identity, 'name': 'orders'})
+        settings = self.store.save_settings(self.connector, paused=False, model='ops-model',
+                                            log_container='orders', log_minutes='15', log_lines='200')
+        result = self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot, settings=settings)
+        client = Mock(model='ops-model')
+        collect = Mock(return_value={'status': 'collected', 'lines': ['2026-11-24T00:00:00Z timeout']})
+
+        def analyze(payload):
+            view = self.store.latest(self.connector, self.revision)
+            self.assertEqual(view['activity'][-1]['stage'], 'holmes')
+            self.assertEqual(view['evidence'], payload['context'])
+            return 'Connection timeout [docker-logs].'
+
+        client.investigate.side_effect = analyze
+        self.assertTrue(run_next(self.store, client, lambda _: self.revision, collect=collect))
+        self.assertEqual(collect.call_args.args[1]['id'], identity)
+        view = self.store.latest(self.connector, self.revision)
+        self.assertEqual(view['id'], result['id'])
+        self.assertEqual(view['status'], 'succeeded')
+        self.assertEqual([entry['stage'] for entry in view['activity']],
+                         ['queue', 'inventory', 'logs', 'logs', 'holmes', 'findings'])
+
+    def test_settings_reject_unbounded_log_collection(self):
+        with self.assertRaises(ValueError):
+            self.store.save_settings(self.connector, paused=False, model='',
+                                     log_container='orders', log_minutes='61', log_lines='200')
+
+    def test_docker_logs_bound_the_command_and_redact_sensitive_lines(self):
+        identity = 'a' * 64
+        cmd = docker.evidence_command(identity, 'orders', 100, 200, 20)
+        self.assertIn(f"--format '{{{{.Name}}}}' {identity}", cmd)
+        self.assertIn("= '/orders' &&", cmd)
+        self.assertIn(f'--since 100 --until 200 --tail 20 --timestamps {identity}', cmd)
+        with self.assertRaises(ValueError):
+            docker.evidence_command('a; invalid', 'orders', 100, 200, 20)
+        with self.assertRaises(ValueError):
+            docker.evidence_command(identity, "orders'; invalid", 100, 200, 20)
+        output = (b'3 137 true\n2026-11-24T00:00:00Z timeout\n'
+                  b'2026-11-24T00:00:01Z {"password":"secret"}\n'
+                  b'2026-11-24T00:00:02Z postgresql://user:pass@db/foo\n'
+                  b'POSTGRES_PASSWORD=synthetic-db-credential\n'
+                  b'AWS_SECRET_ACCESS_KEY=synthetic-cloud-credential\n')
+        result = docker.parse_evidence(output, 20)
+        self.assertEqual(result['restart_count'], 3)
+        self.assertEqual(result['exit_code'], 137)
+        self.assertTrue(result['oom_killed'])
+        self.assertEqual(len(result['lines']), 5)
+        self.assertNotIn('secret', str(result))
+        self.assertNotIn('user:pass', str(result))
+        self.assertNotIn('synthetic-', str(result))
+
+    def test_changed_log_destination_keeps_logs_out_of_worker_and_model(self):
+        self.snapshot['inventory']['containers'].append({'id': '1' * 64, 'name': 'orders'})
+        settings = self.store.save_settings(self.connector, paused=False, model='',
+                                            log_container='orders', log_minutes=15, log_lines=200,
+                                            log_destination='previous')
+        self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot,
+                           settings=settings, log_destination='current')
+        client = Mock(model='')
+        client.investigate.return_value = 'Partial evidence.'
+        collect = Mock()
+        self.assertTrue(run_next(self.store, client, lambda _: self.revision, collect=collect))
+        collect.assert_not_called()
+        logs = client.investigate.call_args.args[0]['context']['logs']
+        self.assertEqual(logs['status'], 'unavailable')
+        self.assertIn('approval', logs['reason'])
+
+    def test_unavailable_model_is_rechecked_before_evidence_submission(self):
+        self.store.enqueue(self.connector, self.revision, 'operator', self.snapshot, ai_revision='current')
+        client = Mock(model='')
+        prepare = Mock(side_effect=[(client, 'current'), (None, 'current')])
+        self.assertTrue(run_next(self.store, None, lambda _: self.revision, prepare=prepare))
+        client.investigate.assert_not_called()
+        self.assertEqual(self.store.latest(self.connector, self.revision)['status'], 'failed')
+
+    @patch('devoperator.investigation.HTTPConnection')
+    def test_bundled_client_sends_evidence_to_chat(self, connection_factory):
+        client = HolmesClient('http://holmes:5050', model='ops-model', allow_bundled=True)
+        connection = connection_factory.return_value
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read1.side_effect = [b'{"analysis":"No failures."}', b'']
+        self.assertEqual(client.investigate({'context': {'logs': 'fixture'}}), 'No failures.')
+        method, path = connection.request.call_args.args[:2]
+        body = json.loads(connection.request.call_args.kwargs['body'])
+        self.assertEqual((method, path, body['model']), ('POST', '/api/chat', 'ops-model'))
+        self.assertIn('fixture', body['ask'])
 
     @patch('devoperator.investigation.HTTPSConnection')
     def test_https_client_only_returns_bounded_analysis_and_redacts_credentials(self, connection_factory):

@@ -1,4 +1,5 @@
 import hmac
+import hashlib
 import os
 import re
 import secrets
@@ -19,11 +20,12 @@ from .ai_settings import AISettings, PROVIDERS as AI_PROVIDERS
 from .connectors import ConnectorRegistry, DuplicateConnectorName, PostgresConnectorRegistry, database_url
 from .docker import DemoDocker, InventoryUnavailable, SshDocker
 from .identity import configure_identity
-from .investigation import InvestigationStore, InvestigationUnavailable, run_next
+from .investigation import BUNDLED_HOLMES_URL, InvestigationStore, InvestigationUnavailable, run_next
 from .network import approved_ssh
 from .operations import ConnectorOperations
 from .providers import CONNECTOR_TYPES, ProviderUnavailable, validate_airflow_endpoint, validate_airflow_token
 from .recovery import Recovery, RecoveryConfig, RecoveryConflict
+from .worker import collect_docker_evidence
 from . import managed_ssh
 
 
@@ -97,6 +99,41 @@ def create_app(config=None):
             return None
         return recovery_config.target(connector_id)
 
+    def model_aliases(policy):
+        result, _ = ai_settings_store.test_status(policy['connection_revision'])
+        return sorted(set((result or {}).get('models', [])) | ({policy['model']} if policy['model'] else set()))
+
+    def connector_ai_available(metadata, policy, workflow):
+        return bool(app.config['BACKGROUND'] and metadata['kind'] == 'docker_ssh' and metadata['enabled']
+                    and policy['enabled'] and policy['endpoint'] and not workflow['paused']
+                    and metadata['environment'] in policy['environments'])
+
+    def workflow_revision(policy, workflow):
+        return f"{policy['revision']}:{workflow['revision']}"
+
+    def log_destination(policy, model):
+        return hashlib.sha256(
+            f"{policy['connection_revision']}:{policy['provider']}:{model or policy['model']}".encode()
+        ).hexdigest()
+
+    def log_capable(policy, connection):
+        return bool(ai_settings_store.allow_bundled and policy['endpoint'] == BUNDLED_HOLMES_URL
+                    and connection and connection['host_key'] and connection['auth_method'] == 'password')
+
+    def prepare_investigation(connector_id):
+        policy = ai_settings_store.load()
+        workflow = investigations.settings(connector_id)
+        metadata = operations.metadata(connector_id)
+        revision = workflow_revision(policy, workflow)
+        if connector_ai_available(metadata, policy, workflow):
+            model = workflow['model']
+            if not model or model in model_aliases(policy):
+                try:
+                    return ai_settings_store.client({**policy, 'model': model or policy['model']}), revision
+                except (ValueError, InvestigationUnavailable):
+                    pass
+        return None, revision
+
     def process_optional_jobs():
         worked = False
         if recovery and recovery_config.runner:
@@ -106,13 +143,10 @@ def create_app(config=None):
         if investigations:
             policy = ai_settings_store.load()
             worked = ai_settings_store.run_test(policy) or worked
-            client = None
-            if policy['enabled'] and policy['endpoint']:
-                try:
-                    client = ai_settings_store.client(policy)
-                except (ValueError, InvestigationUnavailable):
-                    pass
-            worked = run_next(investigations, client, revision_for, ai_revision=policy['revision']) or worked
+            worked = run_next(
+                investigations, None, revision_for, prepare=prepare_investigation,
+                collect=lambda job, scope: collect_docker_evidence(registry, job, scope, key_path, networks),
+            ) or worked
         return worked
 
     if registry:
@@ -391,8 +425,10 @@ def create_app(config=None):
     def render_dashboard(record, connection, inventory, host_candidates=(), host_discovery_error=None):
         metadata = operations.metadata(record['id']) if record else None
         target = recovery_target_for(record['id']) if record else None
-        investigation = investigations.latest(record['id'], metadata['revision']) if record and investigations else None
+        can_operate = record and allowed('operate', metadata)
+        investigation = investigations.latest(record['id'], metadata['revision']) if can_operate and investigations else None
         ai_policy = ai_settings_store.load() if record and ai_settings_store else None
+        workflow = investigations.settings(record['id']) if record and investigations else None
         rows = inventory['containers']
         counts = {
             'running': sum(row['state'] == 'running' for row in rows),
@@ -425,10 +461,8 @@ def create_app(config=None):
             can_approve=bool(target and allowed('approve', metadata)),
             viewer_id=actor(), investigation=investigation,
             can_manage_ai=can_manage_ai(),
-            can_investigate=bool(ai_policy and ai_policy['enabled'] and ai_policy['endpoint']
-                                 and metadata['environment'] in ai_policy['environments']
-                                 and metadata['enabled'] and metadata['kind'] == 'docker_ssh'
-                                 and allowed('operate', metadata)),
+            can_investigate=bool(can_operate and ai_policy and connector_ai_available(metadata, ai_policy, workflow)),
+            ai_workflow=workflow,
             host_candidates=host_candidates, host_discovery_error=host_discovery_error,
         )
 
@@ -469,18 +503,89 @@ def create_app(config=None):
         require_csrf()
         active_connector(connector_id, 'operate')
         metadata = operations.metadata(connector_id)
+        if not allowed('operate', metadata):
+            abort(404)
         if not investigations or not app.config['BACKGROUND'] or not metadata['enabled'] or metadata['kind'] != 'docker_ssh':
             abort(404)
         policy = ai_settings_store.load()
-        if not policy['enabled'] or not policy['endpoint'] or metadata['environment'] not in policy['environments']:
+        workflow = investigations.settings(connector_id)
+        if not connector_ai_available(metadata, policy, workflow):
             abort(409, description='AI investigations are paused or unavailable for this environment.')
+        if workflow['model'] and workflow['model'] not in model_aliases(policy):
+            abort(409, description='Review the saved connector model in AI workflow settings.')
         try:
             investigations.enqueue(connector_id, metadata['revision'], actor(), operations.snapshot(connector_id),
-                                   ai_revision=policy['revision'])
+                                   ai_revision=workflow_revision(policy, workflow), settings=workflow,
+                                   log_destination=log_destination(policy, workflow['model']), check_metadata=True)
         except ValueError as error:
             abort(409, description=str(error))
         audit(connector_id, 'investigation_requested')
         return redirect(url_for('dashboard', connector_id=connector_id), code=303)
+
+    @app.route('/connectors/<int:connector_id>/ai', methods=['GET', 'POST'])
+    def connector_ai(connector_id):
+        if not authorized():
+            return redirect(url_for('login'))
+        record = active_connector(connector_id, 'admin')
+        metadata = operations.metadata(connector_id)
+        if not allowed('admin', metadata):
+            abort(404)
+        policy = ai_settings_store.load()
+        workflow = investigations.settings(connector_id)
+        connection = registry.managed(connector_id) if metadata['kind'] == 'docker_ssh' else None
+        aliases = model_aliases(policy)
+        error = None
+        if request.method == 'POST':
+            require_csrf()
+            model = request.form.get('model', '').strip()
+            log_container = request.form.get('log_container', '').strip()
+            try:
+                if model and model not in aliases:
+                    raise ValueError('Choose a model from the current HolmesGPT model catalog.')
+                if log_container:
+                    if not log_capable(policy, connection):
+                        raise ValueError('Scoped logs require a verified managed SSH password connection and bundled HolmesGPT.')
+                    if not model and not policy['model']:
+                        raise ValueError('Select a named HolmesGPT model before enabling scoped logs.')
+                    if (request.form.get('policy_revision') != policy['revision']
+                            or request.form.get('log_connection_revision') != connection['revision']):
+                        raise ValueError('HolmesGPT or the SSH connection changed. Review the workflow before saving.')
+                investigations.save_settings(
+                    connector_id, paused=request.form.get('paused') == '1', model=model, log_container=log_container,
+                    log_minutes=request.form.get('log_minutes', '15'), log_lines=request.form.get('log_lines', '200'),
+                    log_connection=connection['revision'] if connection else '',
+                    log_destination=log_destination(policy, model), metadata_revision=metadata['revision'],
+                )
+            except ValueError as problem:
+                error = str(problem)
+            else:
+                audit(connector_id, 'connector_ai_updated')
+                return redirect(url_for('connector_ai', connector_id=connector_id, saved='1'), code=303)
+        return render_template(
+            'connector_ai.html', connector=record, metadata=metadata, workflow=workflow, aliases=aliases,
+            default_model=policy['model'] or 'HolmesGPT default',
+            available=connector_ai_available(metadata, policy, workflow),
+            endpoint=policy['endpoint'], policy_revision=policy['revision'],
+            log_connection_revision=connection['revision'] if connection else '',
+            log_ready=log_capable(policy, connection),
+            log_stale=bool(workflow['log_container'] and not (log_capable(policy, connection)
+                           and connection['revision'] == workflow['log_connection']
+                           and log_destination(policy, workflow['model']) == workflow['log_destination'])),
+            error=error, saved=request.args.get('saved') == '1',
+        ), 400 if error else 200
+
+    @app.get('/api/connectors/<int:connector_id>/investigation')
+    def investigation_activity(connector_id):
+        if not authorized():
+            return jsonify(error='Sign in required.'), 401
+        active_connector(connector_id, 'operate')
+        metadata = operations.metadata(connector_id)
+        if not allowed('operate', metadata):
+            abort(404)
+        result = investigations.latest(connector_id, metadata['revision'])
+        if result is None or (request.args.get('run') and result['id'] != request.args['run']):
+            abort(404)
+        return jsonify(result)
 
     @app.post('/connectors/<int:connector_id>/recovery')
     def request_recovery(connector_id):

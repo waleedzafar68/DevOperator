@@ -4,7 +4,7 @@ import logging
 import sqlite3
 from datetime import datetime, timezone
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 
 import psycopg
 from cryptography.fernet import InvalidToken
@@ -54,6 +54,26 @@ def _read_docker(connector, settings, adapters, key_path, ssh_networks):
     if adapter is None:
         raise InventoryUnavailable('Configure an approved SSH address before requesting inventory.')
     return {'containers': adapter.inventory()}, None
+
+
+def collect_docker_evidence(registry, job, scope, key_path, ssh_networks):
+    settings = registry.managed(job['connector_id'])
+    if not settings or not settings['host_key'] or settings['revision'] != scope['connection']:
+        return {'status': 'unavailable', 'reason': 'The managed SSH connection changed. Review the connector log settings.'}
+    end = int(time())
+    start = end - scope['minutes'] * 60
+    try:
+        connection = approved_ssh(settings, ssh_networks)
+        evidence = managed_ssh.docker_evidence(
+            connection, settings['host_key'], key_path, scope['id'], scope['container'], start, end, scope['limit'],
+        )
+    except (InventoryUnavailable, ValueError) as error:
+        return {'status': 'unavailable', 'reason': str(error)}
+    return {
+        **evidence, 'container_id': scope['id'][:12],
+        'since': datetime.fromtimestamp(start, timezone.utc).isoformat(),
+        'until': datetime.fromtimestamp(end, timezone.utc).isoformat(), 'limit': scope['limit'],
+    }
 
 
 def work_once(registry, operations, adapters, key_path, *, allowed_origins=(), ssh_networks=None):

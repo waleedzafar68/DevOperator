@@ -1,0 +1,56 @@
+{% extends 'base.html' %}
+{% block title %}AI workflow · {{ connector.name }} · DevOperator{% endblock %}
+{% block body %}
+<main class="connector-page">
+  <a href="{{ url_for('dashboard', connector_id=connector.id) }}" class="back-link">← Back to {{ connector.name }}</a>
+  <section class="connector-card" aria-labelledby="workflow-title">
+    <h1 id="workflow-title">{{ connector.name }} AI workflow</h1>
+    <p>{{ metadata.environment|capitalize }} · {{ 'Docker VM' if metadata.kind == 'docker_ssh' else 'Airflow' }}</p>
+    {% if error %}<p class="error-message" role="alert">{{ error }}</p>{% endif %}
+    {% if saved %}<p role="status">Workflow settings saved.</p>{% endif %}
+    {% if metadata.kind == 'airflow' %}
+    <p>AI investigations are awaiting an Airflow evidence adapter. You can save this connector’s model and pause settings now.</p>
+    {% elif available %}
+    <p>Operators can request investigations from this connector’s inventory.</p>
+    {% else %}
+    <p>Investigations are paused or unavailable under the current connector and environment settings.</p>
+    {% endif %}
+    <form method="post">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <input type="hidden" name="policy_revision" value="{{ policy_revision }}">
+      <input type="hidden" name="log_connection_revision" value="{{ log_connection_revision }}">
+      <fieldset class="provider-fields">
+        <legend>Queue and model</legend>
+        <label><input type="checkbox" name="paused" value="1" {% if workflow.paused %}checked{% endif %}> Pause investigations for this connector</label>
+        <label for="connector-model">HolmesGPT model</label>
+        <select id="connector-model" name="model">
+          <option value="">Use global default ({{ default_model }})</option>
+          {% if workflow.model and workflow.model not in aliases %}
+          <option value="{{ workflow.model }}" selected>{{ workflow.model }} (unavailable)</option>
+          {% endif %}
+          {% for alias in aliases %}
+          <option value="{{ alias }}" {% if workflow.model == alias %}selected{% endif %}>{{ alias }}</option>
+          {% endfor %}
+        </select>
+      </fieldset>
+      {% if metadata.kind == 'docker_ssh' %}
+      <fieldset class="provider-fields">
+        <legend>Docker evidence</legend>
+        <p id="log-help">Enter one exact container name to include restart and exit status with redacted Docker logs. Leave it blank for inventory only. Saving approves sharing these excerpts with the named model through {{ endpoint or 'the selected HolmesGPT service' }}.</p>
+        {% if not log_ready %}<p>Scoped logs require a verified managed SSH password connection and bundled HolmesGPT.</p>{% endif %}
+        {% if log_stale %}<p role="status">The connection or model changed. Review this scope before saving it again.</p>{% endif %}
+        <label for="log-container">Container name</label>
+        <input id="log-container" name="log_container" value="{{ workflow.log_container }}" maxlength="128" aria-describedby="log-help" placeholder="orders-api" {% if not log_ready and not workflow.log_container %}disabled{% endif %}>
+        <div class="connector-fields">
+          <div><label for="log-minutes">Lookback in minutes</label><input id="log-minutes" type="number" name="log_minutes" min="1" max="60" value="{{ workflow.log_minutes }}" required></div>
+          <div><label for="log-lines">Maximum log lines</label><input id="log-lines" type="number" name="log_lines" min="1" max="200" value="{{ workflow.log_lines }}" required></div>
+        </div>
+      </fieldset>
+      {% endif %}
+      <div class="form-actions"><button class="button" type="submit">Save workflow</button></div>
+    </form>
+    <h2>Findings and recovery</h2>
+    <p>Open the investigation activity on the connector to inspect evidence and findings. Recovery uses the separate runbook approval flow.</p>
+  </section>
+</main>
+{% endblock %}

@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,6 +14,8 @@ from devoperator.connectors import (
     ConnectorRegistry, DuplicateConnectorName, PostgresConnectorRegistry, database_url,
 )
 from devoperator.managed_ssh import prepare_record
+from devoperator.investigation import InvestigationStore
+from devoperator.operations import ConnectorOperations
 
 
 @unittest.skipUnless(os.getenv('DEVOPERATOR_TEST_POSTGRES'), 'requires the Compose PostgreSQL service')
@@ -72,3 +75,24 @@ class PostgresRegistryTests(unittest.TestCase):
         self.registry.save('Managed VM', connector_id=connector, managed=updated)
         self.assertFalse(self.registry.record_success(previous, 'old host key', '2026-11-24T00:01:00+00:00'))
         self.assertIsNone(self.registry.managed(connector)['host_key'])
+
+    def test_connector_workflow_and_activity_use_durable_postgres_records(self):
+        connector = self.registry.save('Workflow VM')
+        operations = ConnectorOperations(self.registry)
+        metadata = operations.save_metadata(connector, kind='docker_ssh')
+        store = InvestigationStore(self.registry)
+        workflow = store.save_settings(connector, paused=False, model='ops', log_container='',
+                                       log_minutes=15, log_lines=200, metadata_revision=metadata['revision'])
+        snapshot = {'status': 'healthy', 'last_success': datetime.now(timezone.utc).isoformat(),
+                    'inventory': {'containers': []}}
+        result = store.enqueue(connector, metadata['revision'], 'operator', snapshot,
+                               settings=workflow, check_metadata=True)
+        job = dict(store.claim())
+        self.assertTrue(store.record(job, 'holmes', 'Requested analysis.', {'context': {'safe': True}}))
+        store.finish(job, summary='Complete.')
+        reopened = InvestigationStore(PostgresConnectorRegistry(self.url))
+        self.assertEqual(reopened.settings(connector)['model'], 'ops')
+        view = reopened.latest(connector, metadata['revision'])
+        self.assertEqual(view['id'], result['id'])
+        self.assertEqual(view['evidence'], {'safe': True})
+        self.assertEqual([entry['stage'] for entry in view['activity']], ['queue', 'holmes', 'findings'])
