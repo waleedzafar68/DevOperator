@@ -1,0 +1,16 @@
+<figure class="dependency-topology">
+  <header class="map-stamp"><div><strong>Flow topology</strong>{% if topology.model %}<span>{{ topology.model }} · {{ topology.built_at }}</span>{% endif %}</div><button type="button" class="button" data-export-graph>Download PNG</button><span role="status" data-export-status></span></header>
+  <div class="map-viewport" tabindex="0" aria-label="Service dependency graph">
+    {% if topology.svg %}{{ topology|saved_svg|safe }}{% else %}{% include 'dependency_svg.html' %}{% endif %}
+  </div>
+  {% if topology.edges %}<figcaption class="map-legend"><span class="key-inferred">Inferred</span><span class="key-configured">Configured</span><span class="key-observed">Observed call</span><span class="key-failed">Failed call</span></figcaption>{% else %}<figcaption class="map-legend">No connections recorded for these services.</figcaption>{% endif %}
+</figure>
+{% for edge in topology.edges %}
+<details class="map-detail" id="connection-{{ loop.index }}">
+  <summary>{{ edge.caller }} → {{ edge.peer }} · {{ edge.label }} · {% if topology.svg and edge.calls %}Observed connection{% elif edge.calls %}{{ edge.calls }} observed · {{ edge.failures }} failed{% elif edge.state == 'inferred' %}Inferred from configuration or logs{% else %}Configured{% endif %}</summary>
+  {% if edge.signals %}<ul>{% for link in edge.signals %}<li><code>{{ link.signal }}</code>{% if link.inferred %} · {{ link.kind }}{% if link.model_classified %} · AI suggestion{% endif %}{% endif %}</li>{% endfor %}</ul>
+    {% if edge.signals[0].status_url %}<a href="{{ edge.signals[0].status_url }}" rel="noopener noreferrer">Provider status page</a>{% endif %}
+  {% endif %}
+  {% for sample in edge.samples %}<p><a href="{{ evidence_page|default('') }}#{{ sample.evidence_id }}-line-{{ sample.line }}">View call evidence</a> · {{ sample.observed_at }}</p>{% endfor %}
+</details>
+{% endfor %}

@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block title %}{{ connector.name }} AI workflow · DevOperator{% endblock %}
 {% block body %}
-<main class="connector-page">
+<main class="connector-page operator-page">
   <a href="{{ url_for('dashboard', connector_id=connector.id, flow_id=workflow.flow_id if workflow.flow_id != 'new' else none) }}" class="back-link">← Back to {{ connector.name }}</a>
   <section class="connector-card" aria-labelledby="workflow-title">
     <h1 id="workflow-title">{% if metadata.kind == 'docker_ssh' %}{{ 'Create flow' if workflow.flow_id == 'new' else 'Edit flow' }} · {{ workflow.name or connector.name }}{% else %}{{ connector.name }} AI workflow{% endif %}</h1>
@@ -21,7 +21,7 @@
       <a href="{{ url_for('connector_ai', connector_id=connector.id, flow_id='new') }}">Create flow</a>
     </nav>
     {% endif %}
-    <form method="post" id="workflow-settings">
+    <form method="post" id="workflow-settings" class="operator-grid">
       <input type="hidden" name="flow_id" value="{{ workflow.flow_id or 'default' }}">
       {% if metadata.kind == 'docker_ssh' %}
       <fieldset class="provider-fields">
@@ -60,9 +60,38 @@
         </select>
       </fieldset>
       {% if metadata.kind == 'docker_ssh' %}
-      <fieldset class="provider-fields">
+      <fieldset class="provider-fields operator-wide">
+        <legend>Service dependencies</legend>
+        <label for="dependency-peers">External peer aliases</label>
+        <textarea id="dependency-peers" name="dependency_peers" rows="3" maxlength="3200" aria-describedby="peer-help">{{ peer_input }}</textarea>
+        <small id="peer-help">Enter one alias per line, for example payment-api. Use the peer_service value emitted in this flow’s logs. Compose service names within the selected scope are recognized automatically.</small>
+        <label><input type="checkbox" name="discover_dependencies" value="1" {% if workflow.discover_dependencies %}checked{% endif %}> Suggest dependencies with AI</label>
+        <small>Uses environment key names and redacted logs. Matches application URL settings to flow services on the VM. Only the key and matched service are retained.</small>
+      </fieldset>
+      <fieldset class="provider-fields operator-wide">
+        <legend>Investigation instructions</legend>
+        <p>{{ report_instructions }}</p>
+        <label for="flow-focus">Investigation focus</label>
+        <textarea id="flow-focus" name="focus" maxlength="600" rows="3" placeholder="For example, check whether the log window covers the Postgres exit.">{{ workflow.focus }}</textarea>
+        <button type="button" class="button" data-reset-focus>Restore default focus</button>
+        <label><input type="checkbox" name="planning" data-planner-models='{{ managed_aliases|tojson }}'
+          data-bundled="{{ 1 if bundled_planner else 0 }}" data-default-model="{{ default_model }}"
+          {% if workflow.planning %}checked{% endif %}> Use AI to prepare the Holmes brief</label>
+        <small data-plan-help>One additional model call per run. Requires bundled HolmesGPT and a managed model.</small>
+      </fieldset>
+      <fieldset class="provider-fields operator-wide">
         <legend>Docker evidence</legend>
-        <p id="log-help">Approve logs from up to 50 containers. With no selection, HolmesGPT receives inventory only. Saving approves sharing redacted excerpts with the named model through {{ endpoint or 'the selected HolmesGPT service' }}.</p>
+        <div class="evidence-options"><div>
+          <h3>Containers expected to stay running</h3>
+          <p>When automatic investigations are enabled for this environment, an exited or dead container selected here starts an investigation. Leave one-off jobs unchecked.</p>
+          <div class="container-picker">
+          {% for name in (container_projects.keys()|list + workflow.expected_running)|unique|sort %}
+          {% set group = container_projects.get(name, workflow.project) %}
+          <label><input type="checkbox" name="expected_running" value="{{ name }}" data-project="{{ group }}" data-assigned="{{ 1 if group in assigned else 0 }}" {% if name in workflow.expected_running %}checked{% endif %}> {{ name }}</label>
+          {% endfor %}
+          </div>
+        </div><div><h3>Approved evidence containers</h3>
+        <p id="log-help">Select up to 50 containers for the command families below. Saving approves sharing the resulting evidence with the selected model.</p>
         {% if not log_ready %}<p>Scoped logs require a verified managed SSH password connection and bundled HolmesGPT.</p>{% endif %}
         {% if log_stale %}<p role="status">The connection or model changed. Review this scope before saving it again.</p>{% endif %}
         {% if container_choices or unavailable_containers %}
@@ -84,6 +113,26 @@
         {% if not container_choices %}
         <p>Refresh Docker inventory from the <a href="{{ url_for('dashboard', connector_id=connector.id, flow_id=workflow.flow_id if workflow.flow_id != 'new' else none) }}">connector dashboard</a> to see available containers.</p>
         {% endif %}
+        </div></div>
+        <h3>Approved command families</h3>
+        <input type="hidden" name="family_form" value="1">
+        <p>Select a family to approve all listed reads, or select individual commands. Automatic runs use the environment’s evidence collection permission. Host and audit reads require platform-admin approval.</p>
+        <input type="hidden" name="catalog_version" value="{{ catalog_version }}">
+        <label hidden data-read-master><input type="checkbox" name="all_reads" value="1"> {{ 'All read-only commands' if host_allowed else 'All permitted container reads' }}</label>
+        <p aria-live="polite" data-read-summary></p>
+        {% if workflow.log_containers and workflow.legacy_inspect %}<small>For this flow, recent logs also include the previously approved exit code, OOM flag, and restart count.</small>{% endif %}
+        <div class="operator-grid">
+        {% for title, keys in read_families.items() %}
+        <fieldset class="provider-fields" data-command-family><legend>{{ title }}</legend>
+          <label hidden data-family-toggle><input type="checkbox"> Select family</label>
+          {% for key in keys %}
+          <label><input data-family-member type="checkbox" name="{{ 'recent_logs' if key == 'recent' else 'diagnostic' }}" value="{{ key }}"
+            {% if (key == 'recent' and workflow.recent_logs and workflow.log_containers) or key in workflow.diagnostics %}checked{% endif %}
+            {% if not log_ready or (key in host_checks and not host_allowed) %}disabled{% endif %}>
+            {{ read_commands[key] }}</label>
+          {% endfor %}
+        </fieldset>{% endfor %}
+        </div>
         <div class="connector-fields">
           <div><label for="log-minutes">Lookback in minutes</label><input id="log-minutes" type="number" name="log_minutes" min="1" max="60" value="{{ workflow.log_minutes }}" required></div>
           <div><label for="per-container-lines">Lines per container</label>
@@ -97,10 +146,57 @@
         <p>Each investigation can collect up to 5,000 lines in total. Review the allocation for each container in the preview.</p>
       </fieldset>
       {% endif %}
-      <div class="form-actions"><button class="button" type="submit">Save workflow</button>
+      {% if metadata.kind == 'docker_ssh' and workflow.flow_id != 'new' %}
+      <fieldset class="provider-fields">
+        <legend>Internal service connections</legend>
+        <input type="hidden" name="edit_service_links" value="1">
+        {% for caller, peer in workflow.service_links %}<label><input type="checkbox" name="remove_link" value="{{ loop.index0 }}"{% if loop.index0|string in request.form.getlist('remove_link') %} checked{% endif %}> Remove {{ caller }} → {{ peer }}</label>{% endfor %}
+        {% set callers = request.form.getlist('link_caller') %}
+        {% set targets = request.form.getlist('link_target') %}
+        <div data-connection-rows>
+          {% for i in range([1, callers|length, targets|length]|max) %}
+          <div class="service-link-row">
+            <label>Calling service<select name="link_caller"><option value="">Choose service</option>{% for name in flow_services|sort %}<option{% if name == callers[i] %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+            <label>Connects to<select name="link_target"><option value="">Choose destination</option>{% for name in flow_services|sort %}<option{% if name == targets[i] %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+            <button class="button" type="button" data-discard-link>Clear row</button>
+          </div>
+          {% endfor %}
+        </div>
+        <button class="button" type="button" data-add-link>Add another connection</button>
+      </fieldset>
+      {% if flow_services or providers %}<fieldset class="provider-fields"><legend>Service classification</legend>
+        {% for name in (flow_services|sort) + (providers|sort) %}
+        {% set external = loop.index > flow_services|length %}
+        {% set key = 'provider:' ~ name if external else name %}
+        <label for="service-role-{{ loop.index }}">{{ name }}{% if external %} · External dependency{% endif %}</label>
+        <select id="service-role-{{ loop.index }}" name="service_role:{{ key }}">
+          <option value="">Automatic · {{ 'Provider' if external else service_role(name) }}</option>
+          {% for role in service_roles %}<option value="{{ role }}"{% if workflow.service_roles.get(key) == role %} selected{% endif %}>{{ role }}</option>{% endfor %}
+        </select>{% endfor %}
+      </fieldset>{% endif %}
+      {% endif %}
+      <div class="form-actions operator-wide"><button class="button" type="submit">Save workflow</button>
         {% if metadata.kind == 'docker_ssh' and workflow.flow_id != 'new' %}<a class="button" href="{{ url_for('delete_flow', connector_id=connector.id, flow_id=workflow.flow_id) }}">Delete flow</a>{% endif %}
       </div>
     </form>
+    {% if metadata.kind == 'docker_ssh' %}
+    <h2>Team dependency catalog</h2>
+    {% if provider_catalog[0] %}
+    <ul>{% for provider in provider_catalog[0] %}<li><strong>{{ provider.provider }}</strong>
+      {% if provider.status_url %} · <a href="{{ provider.status_url }}" rel="noopener noreferrer">Status page</a>{% endif %}</li>{% endfor %}</ul>
+    {% else %}<p>Review a discovered dependency in an investigation to add the first provider.</p>{% endif %}
+    {% if workflow.discover_dependencies and available and workflow.flow_id != 'new' %}
+    <form method="post" action="{{ url_for('build_diagram', connector_id=connector.id) }}">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="flow_id" value="{{ workflow.flow_id }}">
+      <button class="button" name="mode" value="check">{{ 'Check for topology changes' if saved_diagram else 'Build AI dependency graph' }}</button>
+      {% if saved_diagram %}<button class="button" name="mode" value="rebuild">Rebuild with AI</button>{% endif %}
+    </form>{% endif %}
+    {% set topology = topology|with_service_links(workflow.service_links, flow_services, workflow.service_roles) %}
+    {% if observed %}{% set evidence_page = url_for('investigation_run', connector_id=connector.id, run_id=latest.id) %}{% endif %}
+    {% if topology %}<h3>Service dependency graph</h3>
+    {% if observed and not saved_diagram %}<p>Calls observed in the <a href="{{ evidence_page }}">investigation at {{ latest.created_at }}</a>.</p>{% endif %}
+    {% include 'dependency_map.html' %}{% endif %}
+    {% endif %}
     <h2>Findings and recovery</h2>
     <p>Open the investigation activity on the connector to inspect evidence and findings. Recovery uses the separate runbook approval flow.</p>
   </section>

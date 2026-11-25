@@ -1,13 +1,14 @@
 {% extends 'base.html' %}
 {% block title %}{{ 'Edit' if connector_id else 'Add' }} connector · DevOperator{% endblock %}
 {% block body %}
-<main class="connector-page">
+<main class="connector-page operator-page">
   <a href="{{ url_for('dashboard', connector_id=connector_id) }}" class="back-link">← Back to inventory</a>
   <section class="connector-card" aria-labelledby="form-title">
     <h1 id="form-title">{{ 'Edit' if connector_id else 'Add' }} connector</h1>
     {% if error %}<p class="error-message" role="alert">{{ error }}</p>{% endif %}
-    <form method="post" action="{{ url_for('connector_form', connector_id=connector_id, _method='POST') }}">
+    <form class="operator-grid" method="post" action="{{ url_for('connector_form', connector_id=connector_id, _method='POST') }}">
       <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <fieldset class="provider-fields"><legend>Connector details</legend>
       <label for="name">Connector name</label>
       <input id="name" name="name" value="{{ name }}" maxlength="80" placeholder="e.g. Staging Docker" required>
       <label for="kind">Connector type</label>
@@ -29,6 +30,7 @@
           <option value="0" {% if not attributes.enabled %}selected{% endif %}>Disabled</option>
         </select></div>
       </div>
+      </fieldset>
       <fieldset class="provider-fields" data-provider="docker_ssh">
       <legend>Docker VM access</legend>
       <div class="ssh-address">
@@ -83,14 +85,14 @@
         <input id="api-token" name="api_token" type="password" autocomplete="new-password" maxlength="2048">
         {% if saved_token %}<p>Leave blank to keep the saved token for this endpoint.</p>{% endif %}
       </fieldset>
-      <details {% if telemetry.logs_url or telemetry.metrics_url %}open{% endif %}>
+      <details class="operator-wide" {% if telemetry.logs_url or telemetry.metrics_url %}open{% endif %}>
         <summary>Observability links</summary>
         <label for="logs-url">Logs URL</label>
         <input type="url" id="logs-url" name="logs_url" maxlength="1000" value="{{ telemetry.logs_url }}">
         <label for="metrics-url">Metrics URL</label>
         <input type="url" id="metrics-url" name="metrics_url" maxlength="1000" value="{{ telemetry.metrics_url }}">
       </details>
-      <button class="primary" type="submit">{{ 'Save connector' if connector_id else 'Save and continue to connection setup' }}</button>
+      <button class="primary operator-submit" type="submit">{{ 'Save connector' if connector_id else 'Save and continue to connection setup' }}</button>
     </form>
   </section>
 </main>

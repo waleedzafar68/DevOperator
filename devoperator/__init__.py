@@ -1,3 +1,4 @@
+import click
 import hmac
 import hashlib
 import os
@@ -18,12 +19,16 @@ from werkzeug.security import check_password_hash
 
 from .ai_settings import AISettings, ENVIRONMENTS, PROVIDERS as AI_PROVIDERS
 from .connectors import ConnectorRegistry, DuplicateConnectorName, PostgresConnectorRegistry, database_url
-from .docker import DemoDocker, InventoryUnavailable, SshDocker
+from .docker import HOST_DIAGNOSTICS, READ_COMMANDS, READ_FAMILIES, READ_CATALOG_VERSION, DemoDocker, InventoryUnavailable, SshDocker
+from .topology import diagram_boundary
+from .dependencies import catalog_url, dependency_map, external_suggestions, inferred_connections
+from .topology import SERVICE_ROLES, saved_svg, service_role
+from .dependencies import with_service_links
 from .identity import configure_identity
-from .findings import findings_html, workflow_steps
+from .findings import findings_html, incident_report_sections, workflow_steps
 from .investigation import (
     AI_DEFAULTS, BUNDLED_HOLMES_URL, FRESH_SECONDS, MANAGED_MODELS, InvestigationStore, InvestigationUnavailable, log_container_names, run_next,
-    log_line_limits, selected_inventory,
+    REPORT_INSTRUCTIONS, log_line_limits, selected_inventory,
 )
 from .network import approved_ssh
 from .operations import ConnectorOperations
@@ -38,7 +43,12 @@ SESSION_SECONDS = 8 * 60 * 60
 
 def create_app(config=None):
     app = Flask(__name__)
+    app.jinja_env.globals['dependency_map'] = dependency_map
+    app.jinja_env.filters['with_service_links'] = with_service_links
+    app.jinja_env.globals.update(service_roles=SERVICE_ROLES, service_role=service_role)
+    app.jinja_env.filters['saved_svg'] = saved_svg
     app.jinja_env.filters['findings_html'] = findings_html
+    app.jinja_env.filters['incident_report_sections'] = incident_report_sections
     app.jinja_env.filters['workflow_steps'] = workflow_steps
     app.config.from_mapping(
         SECRET_KEY=os.getenv('DEVOPERATOR_SECRET_KEY') or secrets.token_hex(32),
@@ -182,6 +192,63 @@ def create_app(config=None):
                     pass
         return None, revision
 
+    def queue_flow_run(connector_id, flow_id, actor_name, *, force=False, containers=()):
+        workflow = investigations.settings(connector_id, flow_id)
+        policy = ai_settings_store.load()
+        client, revision = prepare_investigation(connector_id, flow_id)
+        if client is None or (not containers and not workflow['discover_dependencies']):
+            raise ValueError('Enable dependency discovery and a managed investigation model for this flow.')
+        snapshot = scoped_snapshot(connector_id, workflow)
+        destination = log_destination(policy, workflow['model'])
+        names = approved_log_names(policy, registry.managed(connector_id), workflow, snapshot, destination)
+        if not names or force and set(names) != set(workflow['log_containers']):
+            raise ValueError('Refresh inventory and approve available evidence containers for the current model.')
+        if containers:
+            if not set(containers) <= set(names):
+                raise ValueError('Select containers approved for this flow and model.')
+            names = list(dict.fromkeys(containers))
+        ids = [row['id'] for row in snapshot['inventory']['containers'] if row.get('name') in names]
+        return investigations.enqueue(connector_id, operations.metadata(connector_id)['revision'], actor_name, snapshot,
+                                      ai_revision=revision, settings=workflow, selected_logs=names, selected_ids=ids,
+                                      log_destination=destination, check_metadata=True, diagram_only=not containers, force_diagram=force)
+
+    @app.cli.command('investigate-flow')
+    @click.argument('connector_id', type=int)
+    @click.argument('flow_id')
+    @click.argument('containers', nargs=-1, required=True)
+    def investigate_flow_cli(connector_id, flow_id, containers):
+        """Investigate named containers with their flow-approved read-only evidence."""
+        try:
+            run = queue_flow_run(connector_id, flow_id, 'Local operator', containers=containers)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
+        click.echo(run['id'])
+
+    @app.cli.command('build-flow-diagram')
+    @click.argument('connector_id', type=int)
+    @click.argument('flow_id')
+    @click.option('--force', is_flag=True, help='Rebuild with AI even when the stack is unchanged.')
+    def build_flow_diagram_cli(connector_id, flow_id, force):
+        try:
+            run = queue_flow_run(connector_id, flow_id, 'Local administrator', force=force)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
+        click.echo(run['id'])
+
+    @app.post('/connectors/<int:connector_id>/diagram')
+    def build_diagram(connector_id):
+        if not authorized():
+            return redirect(url_for('login'))
+        require_csrf()
+        active_connector(connector_id, 'admin')
+        metadata = operations.metadata(connector_id)
+        flow = request_flow(connector_id, metadata, 'admin')
+        try:
+            run = queue_flow_run(connector_id, flow['flow_id'], actor(), force=request.form.get('mode') == 'rebuild')
+        except ValueError as error:
+            abort(409, description=str(error))
+        return redirect(url_for('investigation_run', connector_id=connector_id, run_id=run['id']), code=303)
+
     def process_optional_jobs():
         worked = False
         if recovery and recovery_config.runner:
@@ -219,8 +286,11 @@ def create_app(config=None):
                         worked = bool(scheduled) or worked
             worked = run_next(
                 investigations, None, revision_for, prepare=prepare_investigation, scope_current=scope_current,
-                collect=lambda job, scope: collect_docker_evidence(registry, job, scope, key_path, networks),
+                collect=lambda job, scope: collect_docker_evidence(
+                    registry, job, scope, key_path, networks,
+                    trace=lambda message: investigations.trace(job, scope['container'], message)),
             ) or worked
+            worked = send_next_report() or worked
         return worked
 
     if registry:
@@ -501,7 +571,7 @@ def create_app(config=None):
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
         response.headers['Content-Security-Policy'] = (
-            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         )
         return response
 
@@ -743,7 +813,7 @@ def create_app(config=None):
             line_limits = {name: limit for name, limit in log_line_limits(workflow, log_names).items() if name in log_names}
             return render_template('investigation_preview.html', connector=record, target=target, rows=rows,
                                    model=model or effective_model or 'HolmesGPT default', endpoint=policy['endpoint'],
-                                   workflow=workflow, logs=log_names, rows_observed=saved['last_success'],
+                                   workflow=workflow, read_commands=READ_COMMANDS, logs=log_names, rows_observed=saved['last_success'],
                                    line_limits=line_limits, log_lines=sum(line_limits.values()),
                                    preview=signer.dumps(binding))
         if preview != binding:
@@ -786,6 +856,19 @@ def create_app(config=None):
         assigned = {flow['project'] for flow in flows if flow['project'] and flow['flow_id'] != flow_id}
         choices = tuple(name for name in log_container_names(snapshot_data) if name in container_projects) if log_ready else ()
         saved_containers = workflow['log_containers']
+        flow_services = {row.get('service') or row['name'] for row in flow_rows(rows, workflow)
+                         if row.get('name') in container_projects}
+        latest = investigations.latest(connector_id, metadata['revision'], flow_id) if flow_id != 'new' else None
+        saved_diagram = investigations.diagram(connector_id, flow_id, diagram_boundary(metadata, workflow)) if (
+            flow_id != 'new' and metadata['kind'] == 'docker_ssh' and workflow.get('discover_dependencies')) else None
+        if latest and latest.get('catalog_scope') != [metadata['team'], workflow['project'], workflow['environment'], workflow['revision']]:
+            latest = None
+        provider_catalog = investigations.catalog(metadata['team'], connector_id, workflow) if metadata['kind'] == 'docker_ssh' else ([], [])
+        observed = ((latest or {}).get('evidence') or {}).get('dependencies', {}).get('edges', [])
+        topology = (saved_diagram or {}).get('topology') or dependency_map(
+            provider_catalog[1], observed, flow_services, (latest or {}).get('inferred_connections', []))
+        providers = (topology or {}).get('providers', [])
+        peer_input = request.form.get('dependency_peers', '\n'.join(workflow['dependency_peers']))
         saved_scope_current = (
             log_ready and connection['revision'] == workflow['log_connection']
             and log_destination(policy, workflow['model']) == workflow['log_destination']
@@ -795,8 +878,32 @@ def create_app(config=None):
             require_csrf()
             model = request.form.get('model', '').strip()
             selected = request.form.getlist('log_container')
+            diagnostics = request.form.getlist('diagnostic')
+            if HOST_DIAGNOSTICS.intersection(diagnostics) and not can_manage_ai():
+                abort(403)
+            recent_logs = 'recent_logs' in request.form if 'family_form' in request.form else workflow['recent_logs']
+            expected = request.form.getlist('expected_running')
             environment = request.form.get('environment', workflow.get('environment') or metadata['environment'])
             try:
+                if 'all_reads' in request.form:
+                    if request.form.get('catalog_version') != str(READ_CATALOG_VERSION):
+                        raise ValueError('The read catalog changed. Reload and review the available commands.')
+                    diagnostics = sorted(set(READ_COMMANDS) - {'recent'} - (set() if can_manage_ai() else HOST_DIAGNOSTICS))
+                    recent_logs = True
+                restricted_reads = HOST_DIAGNOSTICS.intersection(workflow['diagnostics'])
+                if restricted_reads and not can_manage_ai() and selected:
+                    if (not saved_scope_current or not set(selected) <= set(saved_containers)
+                            or int(request.form.get('log_minutes', '15')) > workflow['log_minutes']
+                            or project != workflow['project'] or environment != workflow['environment']
+                            or log_destination(policy, model) != workflow['log_destination']):
+                        raise ValueError('A platform admin must review host or audit reads for the changed scope.')
+                    diagnostics = sorted(set(diagnostics) | restricted_reads)
+                planning = 'planning' in request.form
+                discovery = ('discover_dependencies' in request.form if 'dependency_peers' in request.form
+                             else workflow['discover_dependencies'])
+                if (planning or discovery) and (policy['endpoint'] != BUNDLED_HOLMES_URL
+                        or (model or policy['model']) not in MANAGED_MODELS):
+                    raise ValueError('Select a managed model on bundled HolmesGPT to enable brief preparation.')
                 if metadata['kind'] == 'docker_ssh':
                     if flow_id == 'new' and not request.form.get('project'):
                         raise ValueError('Choose a scope for this flow.')
@@ -804,8 +911,17 @@ def create_app(config=None):
                         abort(403)
                     if project and project not in projects and project != workflow.get('project'):
                         raise ValueError('Select a Compose project from this connector’s inventory.')
+                eligible = {name for name, group in container_projects.items()
+                            if (group == project if project else group not in assigned)}
+                if project == workflow['project']:
+                    eligible.update(name for name in workflow['expected_running']
+                                    if name not in {row.get('name') for row in rows})
+                if not set(expected) <= eligible:
+                    raise ValueError('Choose expected-running containers from this flow.')
                 if model and model not in aliases:
                     raise ValueError('Choose a model from the current HolmesGPT model catalog.')
+                if not recent_logs and not diagnostics:
+                    selected = []
                 if selected:
                     if not log_ready:
                         raise ValueError('Scoped logs require a verified managed SSH password connection and bundled HolmesGPT.')
@@ -823,8 +939,41 @@ def create_app(config=None):
                         permitted.update(name for name in saved_containers if name not in {row.get('name') for row in rows})
                     if not set(selected).issubset(permitted):
                         raise ValueError('Select containers from this connector’s current Docker inventory.')
+                service_links = None
+                roles = dict(workflow['service_roles'])
+                for name in [*flow_services, *('provider:' + p for p in providers)]:
+                    field = 'service_role:' + name
+                    if field in request.form:
+                        value = request.form[field]
+                        if value and value not in SERVICE_ROLES:
+                            raise ValueError('Choose a listed service classification.')
+                        if value:
+                            roles[name] = value
+                        else:
+                            roles.pop(name, None)
+                if 'edit_service_links' in request.form:
+                    removed = set(request.form.getlist('remove_link'))
+                    service_links = [pair for i, pair in enumerate(workflow['service_links']) if str(i) not in removed]
+                    callers = request.form.getlist('link_caller')
+                    targets = request.form.getlist('link_target')
+                    if len(callers) != len(targets):
+                        raise ValueError('Each connection needs a calling service and a destination.')
+                    for caller, target in zip(callers, targets):
+                        if not caller and not target:
+                            continue
+                        if (project != workflow['project'] or environment != workflow['environment']
+                                or caller == target or {caller, target} - flow_services):
+                            raise ValueError('Choose two different services in the saved flow scope.')
+                        if [caller, target] not in service_links:
+                            service_links.append([caller, target])
                 saved_workflow = investigations.save_settings(
                     connector_id, paused=request.form.get('paused') == '1', model=model, log_containers=selected,
+                    expected_running=expected, diagnostics=diagnostics,
+                    dependency_peers=peer_input.split() if 'dependency_peers' in request.form else None,
+                    discover_dependencies=discovery, service_links=service_links, service_roles=roles,
+                    recent_logs=recent_logs, planning=planning, focus=request.form.get('focus', workflow['focus']),
+                    legacy_inspect=workflow['legacy_inspect'] and (
+                        'family_form' not in request.form or bool(recent_logs and saved_containers)),
                     flow_id=flow_id, name=request.form.get('name', workflow.get('name', '')),
                     project=project, environment=environment, per_container_lines=request.form.get('per_container_lines') or None,
                     expected_flow_revision=(request.form.get('flow_revision', workflow['revision']) if flows or flow_id != 'default' else None),
@@ -839,7 +988,7 @@ def create_app(config=None):
                 return redirect(url_for('connector_ai', connector_id=connector_id, saved='1',
                                         flow_id=saved_workflow['flow_id']), code=303)
         return render_template(
-            'connector_ai.html', connector=record, metadata=metadata, workflow=workflow, aliases=aliases,
+            'connector_ai.html', connector=record, metadata=metadata, workflow=workflow, aliases=aliases, latest=latest, flow_services=flow_services, saved_diagram=saved_diagram,
             flows=[flow for flow in flows if flow_allowed('admin', metadata, flow)],
             projects=projects, container_projects=container_projects, assigned=assigned,
             flow_environments=[env for env in ENVIRONMENTS if allowed('admin', {**metadata, 'environment': env})],
@@ -847,6 +996,11 @@ def create_app(config=None):
             available=connector_ai_available(metadata, policy, workflow),
             endpoint=policy['endpoint'], policy_revision=policy['revision'],
             log_connection_revision=connection['revision'] if connection else '',
+            read_families=READ_FAMILIES, read_commands=READ_COMMANDS, catalog_version=READ_CATALOG_VERSION,
+            report_instructions=REPORT_INSTRUCTIONS, managed_aliases=list(MANAGED_MODELS),
+            peer_input=peer_input,
+            provider_catalog=provider_catalog, topology=topology, observed=observed, providers=providers,
+            bundled_planner=policy['endpoint'] == BUNDLED_HOLMES_URL, host_checks=HOST_DIAGNOSTICS, host_allowed=can_manage_ai(),
             log_ready=log_ready, log_stale=bool(saved_containers and not saved_scope_current),
             container_choices=choices, unavailable_containers=[name for name in saved_containers if name not in choices],
             error=error, saved=request.args.get('saved') == '1',
@@ -880,6 +1034,71 @@ def create_app(config=None):
         return render_template('delete_flow.html', connector=record, workflow=flow,
                                metadata=metadata, error=error), 409 if error else 200
 
+    @app.get('/investigations')
+    def investigation_list():
+        if not authorized():
+            return redirect(url_for('login'))
+        runs = []
+        for connector in visible_connectors():
+            metadata = operations.metadata(connector['id'])
+            environments = [env for env in ('', *ENVIRONMENTS)
+                            if flow_allowed('operate', metadata, {'environment': env})]
+            if not environments:
+                continue
+            flows = {flow['flow_id']: flow['name'] for flow in investigations.flows(connector['id'])
+                     if flow_allowed('operate', metadata, flow)}
+            for run in investigations.recent_runs(connector['id'], metadata['revision'], environments):
+                runs.append({**run, 'connector': connector['name'], 'connector_id': connector['id'],
+                             'flow': flows.get(run['flow_id'], 'Archived flow'),
+                             'environment': run['flow_environment'] or metadata['environment']})
+        runs.sort(key=lambda run: run['created_at'], reverse=True)
+        return render_template('investigations.html',
+                               active=[run for run in runs if run['status'] in ('queued', 'running')],
+                               recent=[run for run in runs if run['status'] not in ('queued', 'running')][:50])
+
+    def dependency_review_context(result, connector_id, metadata):
+        scope = result.get('catalog_scope')
+        if not scope or result['status'] in ('queued', 'running'):
+            return None
+        flow = next((item for item in investigations.flows(connector_id) if item['flow_id'] == result['flow_id']), None)
+        if (not flow or not flow_allowed('admin', metadata, flow) or
+                scope != [metadata['team'], flow['project'], flow['environment'], flow['revision']]):
+            return None
+        entries, links = investigations.catalog(metadata['team'], connector_id, flow)
+        graph = (result.get('evidence') or {}).get('dependencies', {})
+        services = result['flow_services'] or graph.get('services', [])
+        inferred = inferred_connections(result['signals'], result.get('brief'), services, entries, flow['dependency_peers'])
+        pending = external_suggestions([{**link, 'peer': link['provider']} for link in inferred], services, entries, links)
+        return dict(flow=flow, entries=entries, pending=pending, links=links, inferred=inferred)
+
+    @app.post('/connectors/<int:connector_id>/investigations/<run_id>/dependency')
+    def review_dependency(connector_id, run_id):
+        if not authorized():
+            return redirect(url_for('login'))
+        require_csrf()
+        active_connector(connector_id, 'operate')
+        metadata = operations.metadata(connector_id)
+        result = investigations.get(connector_id, metadata['revision'], run_id)
+        review = dependency_review_context(result, connector_id, metadata) if result else None
+        if not review:
+            abort(403)
+        candidate = next((item for item in review['pending'] if item['id'] == request.form.get('signal')), None)
+        if candidate:
+            choice = request.form.get('provider', '')
+            create = choice == '+'
+            provider = request.form.get('name', '').strip().lower() if create else choice
+            dismiss = request.form.get('action') == 'dismiss'
+            if not dismiss and not provider:
+                abort(400)
+            try:
+                investigations.review_dependency(metadata['team'], connector_id, review['flow'], candidate,
+                                                 None if dismiss else provider,
+                                                 catalog_url(request.form.get('status_url', '')) if create and not dismiss else '',
+                                                 create and not dismiss)
+            except ValueError as error:
+                return str(error), 400
+        return redirect(url_for('investigation_run', connector_id=connector_id, run_id=run_id), code=303)
+
     @app.get('/connectors/<int:connector_id>/investigations/<run_id>')
     def investigation_run(connector_id, run_id):
         if not authorized():
@@ -891,7 +1110,11 @@ def create_app(config=None):
         metadata = operations.metadata(connector_id)
         back_flow = next((flow['flow_id'] for flow in investigations.flows(connector_id)
                           if flow['flow_id'] == result['flow_id'] and flow_allowed('view', metadata, flow)), None)
-        return render_template('investigation_run.html', active=record, investigation=result, back_flow=back_flow)
+        return render_template('investigation_run.html', active=record, investigation=result, back_flow=back_flow,
+                               review=dependency_review_context(result, connector_id, metadata),
+                               report_environment=result['flow_environment'] or metadata['environment'],
+                               report_ready=has_report_destination(connector_id, metadata['team'], result['flow_environment'] or metadata['environment']),
+                               can_configure_reports=can_manage_ai())
 
     @app.post('/connectors/<int:connector_id>/investigations/<run_id>/guidance')
     def steer_investigation(connector_id, run_id):
@@ -1136,6 +1359,6 @@ def create_app(config=None):
         ), status
 
     from .report_delivery import register_reports
-    register_reports(app, registry, key_path, investigations, operations, authorized, can_manage_ai,
-                     active_connector, flow_allowed, require_csrf, audit)
+    send_next_report, has_report_destination = register_reports(app, registry, key_path, investigations, operations, authorized, can_manage_ai,
+                                        active_connector, flow_allowed, require_csrf, audit)
     return app

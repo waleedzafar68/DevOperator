@@ -1,12 +1,10 @@
 """Private evidence-only relay for managed AI providers."""
 
 import hmac
-import ipaddress
 import json
 import os
 import re
 import secrets
-import socket
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic, time
@@ -18,26 +16,13 @@ from urllib3.exceptions import HTTPError
 from flask import Flask, jsonify, request
 from waitress import serve
 
+from .public_endpoint import public_address
 from .ai_settings import AISettings, compatible_endpoint
 from .connectors import PostgresConnectorRegistry, database_url
 from .investigation import MANAGED_MODELS, MANAGED_MODEL_MARKER, InvestigationUnavailable
 
 
 MAX_BODY = 128 * 1024
-
-
-def _public_address(host, port):
-    addresses = [ipaddress.ip_address(item[4][0]) for item in socket.getaddrinfo(
-        host, port, type=socket.SOCK_STREAM
-    )]
-    if not addresses or any(
-        not address.is_global or address.is_multicast or getattr(address, 'ipv4_mapped', None)
-        or getattr(address, 'sixtofour', None) or getattr(address, 'teredo', None)
-        or address in ipaddress.ip_network('64:ff9b::/96') or address in ipaddress.ip_network('64:ff9b:1::/48')
-        for address in addresses
-    ):
-        raise ValueError('Custom model endpoints must resolve to public IP addresses.')
-    return str(next((address for address in addresses if address.version == 4), addresses[0]))
 
 
 def _request_provider(provider, endpoint, path, payload, headers, seconds):
@@ -47,7 +32,7 @@ def _request_provider(provider, endpoint, path, payload, headers, seconds):
         # Pin the validated DNS result while retaining certificate and hostname verification.
         target = urlsplit(compatible_endpoint(endpoint))
         port = target.port or 443
-        address = _public_address(target.hostname, port)
+        address = public_address(target.hostname, port)
         remaining = max(0.1, deadline - monotonic())
         with HTTPSConnectionPool(
             address, port, assert_hostname=target.hostname, server_hostname=target.hostname,
@@ -83,7 +68,7 @@ def _read_response(status, chunks, deadline):
     return document
 
 
-def provider_completion(provider, config, key, messages, *, max_tokens=2048, seconds=24):
+def provider_completion(provider, config, key, messages, *, max_tokens=4096, seconds=30):
     headers = {'Authorization': f'Bearer {key}'}
     model = config['model']
     endpoint = config['endpoint']
@@ -99,6 +84,7 @@ def provider_completion(provider, config, key, messages, *, max_tokens=2048, sec
             headers['anthropic-workspace-id'] = config['workspace']
         payload = {'model': model, 'system': system, 'messages': [messages[1]], 'max_tokens': max_tokens}
         document = _request_provider(provider, endpoint, '/messages', payload, headers, seconds)
+        stop = document.get('stop_reason')
         content = ''.join(part['text'] for part in document['content'] if part.get('type') == 'text')
     elif provider == 'bedrock':
         payload = {
@@ -107,6 +93,7 @@ def provider_completion(provider, config, key, messages, *, max_tokens=2048, sec
         }
         path = f"/model/{quote(model, safe='')}/converse"
         document = _request_provider(provider, endpoint, path, payload, headers, seconds)
+        stop = document.get('stopReason')
         content = ''.join(part.get('text', '') for part in document['output']['message']['content'])
     else:
         budget = 'max_completion_tokens' if provider == 'openai' else 'max_tokens'
@@ -114,7 +101,10 @@ def provider_completion(provider, config, key, messages, *, max_tokens=2048, sec
         if provider == 'deepseek':
             payload['thinking'] = {'type': 'disabled'}
         document = _request_provider(provider, endpoint, '/chat/completions', payload, headers, seconds)
+        stop = document['choices'][0].get('finish_reason')
         content = document['choices'][0]['message']['content']
+    if stop is not None and stop not in ('stop', 'end_turn', 'stop_sequence'):
+        raise InvestigationUnavailable('The provider stopped before completing the report.')
     if not isinstance(content, str) or not content.strip():
         raise ValueError('Provider returned no text.')
     return content.replace(key, '[redacted]')
@@ -189,9 +179,16 @@ def create_gateway(settings, token):
         except InvestigationUnavailable as error:
             return jsonify(error={'message': str(error)}), 409
         try:
+            planning = prompt.startswith('Prepare investigation brief v1\n')
+            budget = {'max_tokens': 4096, 'seconds': 60} if planning else {}
+            system_text = system['content']
+            if planning:
+                system_text += ('\nFor this planning request, return exactly one JSON object. '
+                                'Use the requested schema and evidence IDs. '
+                                'Omit Markdown, introductory text and closing commentary.')
             content = provider_completion(provider, config, key, [
-                {'role': 'system', 'content': system['content']}, {'role': 'user', 'content': prompt},
-            ])
+                {'role': 'system', 'content': system_text}, {'role': 'user', 'content': prompt},
+            ], **budget)
             return jsonify(id=f'chatcmpl-{secrets.token_hex(12)}', object='chat.completion', model=model,
                            created=int(time()),
                            choices=[{'index': 0, 'message': {'role': 'assistant', 'content': content},

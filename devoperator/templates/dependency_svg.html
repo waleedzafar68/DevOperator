@@ -1,0 +1,21 @@
+<svg class="dependency-map" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="Service dependency graph" viewBox="0 0 {{ topology.width }} {{ topology.height }}" width="{{ topology.width }}" height="{{ topology.height }}">
+  <defs>{% for state in ['configured','inferred','observed','failed'] %}
+    <marker id="arrow-{{ state }}" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="map-fill-{{ state }}" d="M0 0L6 3L0 6Z"/></marker>
+  {% endfor %}</defs>
+  {% for edge in topology.edges %}
+    <a href="#connection-{{ loop.index }}" aria-label="{{ edge.caller }} to {{ edge.peer }} · {{ edge.state }}">
+      <title>{{ edge.caller }} → {{ edge.peer }} · {{ edge.label }} · {{ edge.state }}</title>
+      <path class="map-hit" d="{{ edge.path }}"/><path class="map-line map-{{ edge.state }}" d="{{ edge.path }}" marker-end="url(#arrow-{{ edge.state }})"/>
+      <text class="map-edge-label" text-anchor="middle" x="{{ edge.lx }}" y="{{ edge.ly }}">{{ edge.label }}</text>
+    </a>
+  {% endfor %}
+  {% for n in topology.nodes %}
+    <g class="map-{{ n.kind }}" data-role="{{ n.role|lower }}" transform="translate({{ n.x }} {{ n.y }})">
+      <title>{{ n.name }} · {{ n.caption }}</title>
+      <rect width="174" height="48" rx="9"/>
+      <circle class="map-node-dot" cx="15" cy="17" r="3.5"/>
+      <text class="map-node-name" x="27" y="22">{{ n.name|truncate(18, true, '…', 0) }}</text>
+      <text class="map-node-caption" x="27" y="38">{% if n.kind == 'provider' and n.role != 'Provider' %}{{ n.role }} · {% endif %}{{ n.role if n.kind == 'service' else n.caption }}{% if n.kind == 'service' and n.caption == 'No connection identified' %} · No links{% endif %}</text>
+    </g>
+  {% endfor %}
+</svg>

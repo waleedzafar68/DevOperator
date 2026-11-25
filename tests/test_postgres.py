@@ -120,3 +120,32 @@ class PostgresRegistryTests(unittest.TestCase):
         view = store.get(connector, metadata['revision'], job['id'])
         self.assertEqual(view['status'], 'succeeded')
         self.assertIn('Review probe timing.', [event.get('focus') for event in view['activity']])
+
+    def test_expected_container_clean_exit_rearms_on_return_to_running(self):
+        connector = self.registry.save('Database drill')
+        operations = ConnectorOperations(self.registry)
+        metadata = operations.save_metadata(connector, kind='docker_ssh')
+        store = InvestigationStore(self.registry)
+        flow = store.save_settings(connector, flow_id='new', project='dev', name='Dev',
+                                   environment='development', paused=False, model='', log_containers=[],
+                                   log_minutes=15, log_lines=100, expected_running=['db'])
+
+        def observe(state):
+            operations.enqueue(connector)
+            operations.finish(operations.claim(), inventory={'containers': [
+                {'name': 'db', 'id': 'a' * 64, 'project': 'dev', 'state': state, 'health': ''},
+                {'name': 'migration', 'id': 'b' * 64, 'project': 'dev', 'state': 'exited', 'health': ''},
+            ]})
+            return store.observe_unhealthy(connector, metadata['revision'], flow,
+                                           operations.snapshot(connector), 'policy', [], '')
+
+        self.assertFalse(observe('running'))
+        self.assertTrue(observe('exited'))
+        store.finish(dict(store.claim()), summary='Stopped.')
+        self.assertFalse(observe('exited'))
+        self.assertFalse(observe('running'))
+        self.assertTrue(observe('dead'))
+        listed = store.recent_runs(connector, metadata['revision'], ['development'])
+        self.assertEqual([run['status'] for run in listed], ['queued', 'succeeded'])
+        self.assertEqual(listed[0]['actor'], 'Automatic investigation')
+        self.assertEqual(store.recent_runs(connector, metadata['revision'], ['staging']), [])

@@ -416,6 +416,35 @@ class AISettingsTests(ConnectorFixture, TestCase):
         self.assertNotIn('logs', self.client.get(endpoint).json['evidence'])
         ssh.assert_not_called()
 
+        from devoperator.docker import DIAGNOSTICS, READ_CATALOG_VERSION
+        selections = dict(**form, family_form='1', log_container='workload', focus='Check the exit window.')
+        self.assertEqual(self.submit(path + '/ai', **selections, all_reads='1', catalog_version='stale').status_code, 400)
+        self.assertEqual(self.submit(path + '/ai', **selections, all_reads='1',
+                                     catalog_version=str(READ_CATALOG_VERSION)).status_code, 303)
+        store = InvestigationStore(registry)
+        saved = store.settings(connector_id)
+        self.assertEqual(set(saved['diagnostics']), set(DIAGNOSTICS))
+        self.assertEqual(saved['focus'], selections['focus'])
+        self.assertTrue(saved['recent_logs'])
+        from devoperator import create_app
+        with patch('devoperator.configure_identity') as identity:
+            person = identity.return_value.principal.return_value
+            person.allows.side_effect = lambda role, team, env: team != '*'
+            person.subject, person.display_name = 'scoped-admin', 'Scoped admin'
+            scoped = create_app(self.config).test_client()
+            with scoped.session_transaction() as session:
+                session['csrf'] = 'fixture'
+            def scoped_save(**changes):
+                return scoped.post(path + '/ai', data={**selections, 'csrf': 'fixture', **changes}).status_code
+            self.assertEqual(scoped_save(diagnostic='audit'), 403)
+            self.assertEqual(scoped_save(log_minutes='60'), 400)
+            self.assertEqual(scoped_save(all_reads='1', catalog_version=str(READ_CATALOG_VERSION)), 303)
+            self.assertEqual(set(store.settings(connector_id)['diagnostics']), set(DIAGNOSTICS))
+        self.assertEqual(self.submit(path + '/ai', **selections).status_code, 303)
+        cleared = store.settings(connector_id)
+        self.assertEqual(cleared['log_containers'], [])
+        self.assertFalse(cleared['recent_logs'])
+
     def test_bundled_compose_url_is_the_only_http_exception_and_starts_paused(self):
         with patch.dict(os.environ, {'DEVOPERATOR_HOLMES_LOCAL': '1', 'DEVOPERATOR_HOLMES_URL': ''}):
             client = self.signed_in_client()

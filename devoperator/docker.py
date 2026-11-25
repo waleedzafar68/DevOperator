@@ -1,5 +1,6 @@
 import json
 import re
+import shlex
 import subprocess
 import unicodedata
 
@@ -18,15 +19,114 @@ LOG_CONTAINER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 SENSITIVE_LOG_LINE = re.compile(
     r'(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,40}[_-]){0,8}(?:password|passwd|secret|(?:api|access|private|client)[ _-]?key|'
     r'(?:access|refresh|auth|session)[ _-]?token|token|authorization|cookie|'
-    r'database[ _-]?url|dsn|connection[ _-]?string)["\x27]?\s*[:=]'
+    r'database[ _-]?url|dsn|connection[ _-]?string|webhook(?:[ _-]?url)?)["\x27]?\s*[:=]'
     r'|\b(?:bearer|basic)\s+\S+|[a-z][a-z0-9+.-]*://[^/\s@]+@'
-    r'|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b'
+    r'|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|'
+    r'xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b'
+    r'|https://hooks\.slack\.com/services/|[?&](?:sig|token|api[_-]?key|signature)='
 )
 KEY_BLOCK = re.compile(r'-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|\Z)')
+PII_FIELD = re.compile(
+    r'(?i)(\b(?:[a-z0-9]+[_-])*(?:email(?:[_-]?address)?|phone(?:[_-]?number)?|ssn|'
+    r'(?:first|last|full)[_-]?name|date[_-]?of[_-]?birth|customer[_-]?id|postal[_-]?address)'
+    r'["\x27]?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|\x27(?:[^\x27\\]|\\.)*\x27|[^,;}]+)'
+)
+PII_VALUE = re.compile(
+    r'(?i)(?<![\w@])[\w.!#$%&\x27*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+'
+    r'|(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])'
+    r'|(?<![\w:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![\w:])'
+    r'|(?<!\d)(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]\d{3}[ .-]\d{4}(?!\d)'
+    r'|(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)'
+)
+LOG_TIMESTAMP = re.compile(r'^\d{4}-\d\d-\d\dT[0-9:.+-]+Z? ')
+
+
+def redact_pii(text):
+    return PII_VALUE.sub('[redacted]', PII_FIELD.sub(r'\1"[redacted]"', text))
+
+
+def _dependency_log_fields(body):
+    if not body.startswith('{') or 'dependency_' not in body:
+        return body
+    try:
+        event = json.loads(body)
+    except (ValueError, RecursionError):
+        return body
+    if not isinstance(event, dict):
+        return body
+    if event.get('event') == 'dependency_config':
+        keys = ('event', 'env_key')
+    elif event.get('event') == 'dependency_call':
+        keys = ('event', 'peer_service', 'outcome')
+    else:
+        return body
+    return json.dumps({key: event[key] for key in keys if isinstance(event.get(key), str)})
 
 
 class InventoryUnavailable(Exception):
     pass
+
+
+DIAGNOSTICS = {
+    'events': 'Container lifecycle events',
+    'runtime': 'Restart policy, timestamps and Compose service',
+    'startup': 'First retained container logs (up to 20 lines)',
+    'project': 'Current Compose project containers',
+    'host': 'Docker service lifecycle and host boot time',
+    'audit': 'Docker command audit login IDs',
+}
+READ_CATALOG_VERSION = 1
+READ_COMMANDS = {'recent': 'Timestamped logs in the incident window', **DIAGNOSTICS}
+READ_FAMILIES = {
+    'Docker get / inspect': ('runtime',), 'Docker list': ('project',),
+    'Docker logs': ('recent', 'startup'), 'Docker events': ('events',),
+    'Host diagnostics': ('host',), 'Audit records': ('audit',),
+}
+HOST_DIAGNOSTICS = {'host', 'audit'}
+
+
+def diagnostic_command(identity, name, project, start, end, checks):
+    evidence_command(identity, name, start, end, 1)
+    if project and not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', project):
+        raise ValueError('Invalid Compose project.')
+    if not set(checks) <= DIAGNOSTICS.keys():
+        raise ValueError('Unknown diagnostic check.')
+    # Match EXECVE and SYSCALL records by the audit event ID. Emit only login
+    # IDs for Docker invocations referencing this exact container ID.
+    audit_filter = (
+        '{key=$2; for(i=3;i<=NF;i++){'
+        'if($1=="type=SYSCALL" && $i~/^auid=[0-9]+$/) uid[key]=$i;'
+        f'if($1=="type=EXECVE" && $i~/^a[0-9]+="({identity}|{identity[:12]})"$/) target[key]=1'
+        '}} END{for(k in target) if(k in uid) print k,uid[k]}'
+    )
+    commands = {
+        'events': f"docker events --since {start} --until {end} --filter container={identity} "
+                  "--filter event=start --filter event=stop --filter event=kill --filter event=die "
+                  "--filter event=oom --filter event=restart --filter event=destroy "
+                  "--format '{{.Time}} {{.Action}}' | tail -20",
+        'runtime': "docker inspect --format 'exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} "
+                   "policy={{.HostConfig.RestartPolicy.Name}} started={{.State.StartedAt}} "
+                   '{{.State.FinishedAt}} {{index .Config.Labels "com.docker.compose.service"}}\' ' + identity,
+        'startup': f'docker logs --timestamps --until {end} {identity} 2>&1 | head -20; '
+                   's=( "${PIPESTATUS[@]}" ); [[ ${s[0]} == 0 || ${s[0]} == 141 ]]',
+        'project': (f'docker ps -a --filter label=com.docker.compose.project={project} '
+                    "--format '{{.Names}} {{.State}}' | head -40") if project else 'false',
+        'host': f"journalctl --utc -q -u docker.service --since @{start} --until @{end} "
+                'MESSAGE_ID=39f53479d3a045ac8e11786248231fbf '
+                'MESSAGE_ID=9d1aaa27d60140bd96365438aad20286 -n 10 -o json '
+                '--output-fields=MESSAGE_ID && TZ=UTC uptime -s',
+        'audit': f'LC_ALL=C TZ=UTC ausearch -c docker --raw '
+                 f'-ts $(date -u -d @{start} "+%m/%d/%Y %T") -te $(date -u -d @{end} "+%m/%d/%Y %T") '
+                 f'| awk {shlex.quote(audit_filter)} | tail -10',
+    }
+    # Only fixed check IDs are accepted. Assert the live name/project binding
+    # before reading any data, including when a container has been renamed.
+    binding = '{{.Name}}|{{with index .Config.Labels "com.docker.compose.project"}}{{.}}{{end}}'
+    script = [f'test "$(docker inspect --format {shlex.quote(binding)} {identity})" = '
+              f'{shlex.quote("/" + name + "|" + project)} || exit 1', 'set -o pipefail']
+    for check in checks:
+        script.extend([f'echo "CHECK {check}"', f'( {commands[check]} ) || echo "Check unavailable"'])
+    return 'bash -c ' + shlex.quote('\n'.join(script))
 
 
 def evidence_command(identity, name, start, end, limit):
@@ -58,9 +158,14 @@ def parse_evidence(output, limit, credential=b''):
     for raw in reversed(source_lines[-limit:]):
         if not raw.strip():
             continue
-        if SENSITIVE_LOG_LINE.search(raw):
-            timestamp = re.match(r'^\d{4}-\d\d-\d\dT[0-9:.+-]+Z? ', raw)
-            raw = (timestamp[0] if timestamp else '') + '[sensitive log line redacted]'
+        timestamp = LOG_TIMESTAMP.match(raw)
+        prefix = timestamp[0] if timestamp else ''
+        body = _dependency_log_fields(raw[len(prefix):])
+        if SENSITIVE_LOG_LINE.search(body):
+            body = '[sensitive log line redacted]'
+        else:
+            body = redact_pii(body)
+        raw = prefix + body
         encoded = raw.encode('utf-8')
         if len(encoded) > MAX_LOG_LINE_BYTES:
             truncated = True

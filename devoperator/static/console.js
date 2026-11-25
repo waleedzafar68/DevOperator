@@ -1,8 +1,7 @@
-const search = document.querySelector('#container-search');
-const filter = document.querySelector('#container-filter');
-
-
 function updateInventory() {
+  const search = document.querySelector('#container-search');
+  const filter = document.querySelector('#container-filter');
+  if (!search || !filter) return;
   const query = search.value.trim().toLowerCase();
   const state = filter.value;
   let visible = 0;
@@ -19,8 +18,12 @@ function updateInventory() {
   document.querySelector('#no-containers').hidden = visible > 0;
 }
 
-search?.addEventListener('input', updateInventory);
-filter?.addEventListener('change', updateInventory);
+document.addEventListener('input', event => {
+  if (event.target.id === 'container-search') updateInventory();
+});
+document.addEventListener('change', event => {
+  if (event.target.id === 'container-filter') updateInventory();
+});
 
 const connectorKind = document.querySelector('#kind');
 if (connectorKind) {
@@ -37,7 +40,54 @@ if (connectorKind) {
 
 const pending = document.querySelector('[data-connector-pending]');
 const investigation = document.querySelector('[data-investigation-feed]');
-if (pending && !investigation) window.setTimeout(() => window.location.assign(pending.dataset.connectorPending), 2500);
+const planner = document.querySelector('[data-planner-models]');
+if (planner) {
+  const model = document.querySelector('#connector-model');
+  const updatePlanner = () => {
+    planner.disabled = planner.dataset.bundled !== '1' ||
+      !JSON.parse(planner.dataset.plannerModels).includes(model.value || planner.dataset.defaultModel);
+  };
+  model.addEventListener('change', updatePlanner);
+  updatePlanner();
+  document.querySelector('[data-reset-focus]').addEventListener('click', () => {
+    document.querySelector('#flow-focus').value = '';
+  });
+}
+const masterLabel = document.querySelector('[data-read-master]');
+const readMembers = [...document.querySelectorAll('[data-family-member]:enabled')];
+function syncMaster() {
+  if (!masterLabel) return;
+  const master = masterLabel.querySelector('input');
+  master.checked = readMembers.length > 0 && readMembers.every(input => input.checked);
+  master.indeterminate = !master.checked && readMembers.some(input => input.checked);
+  const selected = [...document.querySelectorAll('[data-family-member]:checked')];
+  document.querySelector('[data-read-summary]').textContent = selected.length
+    ? selected.map(input => input.closest('label').textContent.trim()).join(' · ') : 'Inventory only';
+}
+if (masterLabel && readMembers.length) {
+  masterLabel.hidden = false;
+  masterLabel.querySelector('input').addEventListener('change', event => {
+    const checked = event.target.checked;
+    readMembers.forEach(input => { input.checked = checked; });
+    readMembers.forEach(input => input.dispatchEvent(new Event('change')));
+  });
+}
+document.querySelectorAll('[data-command-family]').forEach(family => {
+  const label = family.querySelector('[data-family-toggle]');
+  const toggle = label.querySelector('input');
+  const members = [...family.querySelectorAll('[data-family-member]:enabled')];
+  if (!members.length) return;
+  label.hidden = false;
+  function sync() {
+    toggle.checked = members.every(member => member.checked);
+    toggle.indeterminate = !toggle.checked && members.some(member => member.checked);
+    syncMaster();
+  }
+  toggle.addEventListener('change', () => { members.forEach(member => { member.checked = toggle.checked; }); syncMaster(); });
+  members.forEach(member => member.addEventListener('change', sync));
+  sync();
+});
+if (pending && !investigation && (!document.querySelector('[data-live-inventory]') || pending.closest('.recovery-action'))) window.setTimeout(() => window.location.assign(pending.dataset.connectorPending), 2500);
 if (investigation) {
   let failures = 0;
   let activityLength = investigation.querySelector('[data-run-events]').childElementCount;
@@ -56,6 +106,34 @@ if (investigation) {
       }
       if (!response.ok) throw new Error('Activity unavailable');
       const run = await response.json();
+      const output = investigation.querySelector('[data-command-output]');
+      if (output && run.transcript && output.textContent !== run.transcript) {
+        const follow = output.scrollHeight - output.scrollTop - output.clientHeight < 16;
+        output.textContent = run.transcript;
+        if (follow) output.scrollTop = output.scrollHeight;
+      }
+      const brief = run.brief;
+      const panel = investigation.querySelector('[data-brief-panel]');
+      if (panel) {
+        panel.hidden = !brief;
+        if (brief) {
+          panel.querySelector('[data-brief-meta]').textContent = brief.status === 'cached'
+            ? 'Flow diagram reused' : brief.model + ' · ' + brief.seconds + 's';
+          const rows = [
+            ...(brief.questions || []).map(q => q.question + ' (' + q.evidence_ids.join(', ') + ')'),
+            ...(brief.window_gaps || []).map(gap => 'Time window · ' + gap),
+            ...(brief.uncertainties || []).map(gap => 'Uncertainty · ' + gap),
+            ...(brief.reason ? [(brief.status === 'fallback' ? 'Using built-in instructions. ' : '') + brief.reason] : []),
+          ];
+          panel.querySelector('[data-brief-items]').replaceChildren(...rows.map(row => {
+            const li = document.createElement('li');
+            li.textContent = row;
+            return li;
+          }));
+        }
+      }
+      const consoleState = investigation.querySelector('[data-console-state]');
+      if (consoleState) consoleState.textContent = ['queued','running'].includes(run.status) ? 'Live' : 'Recorded';
       failures = 0;
       const steering = document.querySelector('[data-steering-form]');
       if (steering && !run.guidance_open) steering.hidden = true;
@@ -86,7 +164,7 @@ if (investigation) {
         const submissionMessages = {
           received: 'HolmesGPT returned a response to the request containing these exact excerpts.',
           attempted: 'These excerpts were prepared for the request. Delivery is unconfirmed.',
-          prepared: 'These excerpts have not been submitted.',
+          prepared: run.planner_submission ? 'Brief preparation was requested with these excerpts. Final analysis has not been requested.' : 'These excerpts have not been submitted.',
         };
         evidence.querySelector('[data-excerpt-status]').textContent =
           submissionMessages[run.submission_state] || 'These are the excerpts recorded for this investigation.';
@@ -132,6 +210,12 @@ if (investigation) {
 }
 
 const authentication = document.querySelector('#auth-method');
+document.querySelector('.service-dependencies')?.addEventListener('click', (event) => {
+  const link = event.target.closest('a');
+  const observation = link && document.getElementById(link.hash.slice(1));
+  const evidence = observation?.closest('details');
+  if (evidence) evidence.open = true;
+});
 const reportChannel = document.querySelector('#report-channel');
 if (reportChannel) {
   const updateReportFields = () => {
@@ -213,6 +297,36 @@ function enableContainerSelection(form, checkboxes, status, allowEmpty) {
   updateCount();
 }
 
+const flowProject = document.getElementById('flow-project');
+if (flowProject) {
+  function filterExpectedContainers() {
+    for (const box of document.querySelectorAll('[name="expected_running"]')) {
+      box.disabled = flowProject.value === '__unassigned__' ? box.dataset.assigned === '1'
+        : !flowProject.value || box.dataset.project !== flowProject.value;
+      box.closest('label').hidden = box.disabled;
+    }
+  }
+  flowProject.addEventListener('change', filterExpectedContainers);
+  filterExpectedContainers();
+}
+
+const runList = document.getElementById('investigation-list');
+if (runList) {
+  async function refreshRuns() {
+    try {
+      if (document.hidden) return;
+      const response = await fetch(location.href, {cache: 'no-store'});
+      if (response.redirected) { location.assign(response.url); return; }
+      if (!response.ok) return;
+      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const next = page.getElementById('investigation-list');
+      if (next && next.innerHTML !== runList.innerHTML) runList.replaceChildren(...next.children);
+    } catch { /* Retry at the next refresh. */ }
+    finally { setTimeout(refreshRuns, 5000); }
+  }
+  setTimeout(refreshRuns, 5000);
+}
+
 function bindInventorySelection() {
   const selectionForm = document.getElementById('investigation-selection');
   const selectionCount = document.getElementById('selection-count');
@@ -226,6 +340,8 @@ bindInventorySelection();
 
 const liveInventory = document.querySelector('[data-live-inventory]');
 if (liveInventory) {
+  let lastInventory = liveInventory.innerHTML;
+  const fragmentCache = new Map();
   const refreshInventory = async () => {
     if (document.hidden) return;
     const response = await fetch(liveInventory.dataset.liveInventory, {cache: 'no-store'});
@@ -236,36 +352,53 @@ if (liveInventory) {
     if (!response.ok) return;
     const page = new DOMParser().parseFromString(await response.text(), 'text/html');
     const next = page.querySelector('[data-live-inventory]');
-    if (!next || next.dataset.latestRun !== liveInventory.dataset.latestRun ||
-        Boolean(next.querySelector('#investigation-selection')) !== Boolean(document.querySelector('#investigation-selection'))) {
-      window.location.assign(liveInventory.dataset.liveInventory);
-      return;
-    }
-    const tbody = liveInventory.querySelector('tbody');
-    const nextBody = next.querySelector('tbody');
-    if (nextBody.innerHTML !== liveInventory.dataset.lastRows) {
-      const checked = new Set([...tbody.querySelectorAll('input:checked')].map(box => box.value));
-      liveInventory.dataset.lastRows = nextBody.innerHTML;
-      tbody.replaceChildren(...nextBody.children);
-      for (const box of tbody.querySelectorAll('input')) box.checked = checked.has(box.value);
-      const form = liveInventory.querySelector('#investigation-selection');
-      if (form) form.replaceWith(next.querySelector('#investigation-selection'));
+    if (!next) return;
+    if (lastInventory !== next.innerHTML) {
+      const search = liveInventory.querySelector('#container-search')?.value || '';
+      const filter = liveInventory.querySelector('#container-filter')?.value || 'all';
+      const project = liveInventory.querySelector('[data-project-list]')?.value;
+      const checked = new Set([...liveInventory.querySelectorAll('input:checked')].map(box => box.value));
+      const focus = document.activeElement;
+      const focusId = focus?.id;
+      const focusedContainer = focus?.name === 'container_id' ? focus.value : null;
+      const caret = focusId === 'container-search' ? focus.selectionStart : null;
+      lastInventory = next.innerHTML;
+      liveInventory.replaceChildren(...next.children);
+      for (const box of liveInventory.querySelectorAll('[name="container_id"]')) box.checked = checked.has(box.value);
       bindInventorySelection();
-      liveInventory.querySelector('#no-containers').textContent = next.querySelector('#no-containers').textContent;
-      updateInventory();
+      const projectSelect = liveInventory.querySelector('[data-project-list]');
+      if (projectSelect && [...projectSelect.options].some(option => option.value === project)) projectSelect.value = project;
+      const field = liveInventory.querySelector('#container-search');
+      if (field) {
+        field.value = search;
+        liveInventory.querySelector('#container-filter').value = filter;
+        updateInventory();
+      }
+      const restore = focusedContainer ? [...liveInventory.querySelectorAll('[name="container_id"]')].find(
+        box => box.value === focusedContainer) : focusId && liveInventory.querySelector('#' + CSS.escape(focusId));
+      restore?.focus({preventScroll: true});
+      if (restore && caret !== null) restore.setSelectionRange(caret, caret);
     }
-    for (const selector of ['.stats', '.connection-status time', '.topbar .mode']) {
+    const refreshButton = document.querySelector('button.refresh');
+    const nextButton = page.querySelector('button.refresh');
+    if (refreshButton && nextButton) refreshButton.disabled = nextButton.disabled;
+    for (const selector of ['.connection-status', '.connector-readiness', '.topbar .mode', '#live-run-history']) {
       const current = document.querySelector(selector);
       const incoming = page.querySelector(selector);
-      if (current && incoming && current.outerHTML !== incoming.outerHTML) current.replaceWith(incoming);
+      if (current && incoming && fragmentCache.get(selector) !== incoming.innerHTML) {
+        fragmentCache.set(selector, incoming.innerHTML);
+        const expanded = current.querySelector('details')?.open;
+        current.replaceChildren(...incoming.childNodes);
+        if (expanded && current.querySelector('details')) current.querySelector('details').open = true;
+      }
     }
   };
   const pollInventory = async () => {
     try { await refreshInventory(); }
     catch { /* Retry a transient network failure on the next poll. */ }
-    window.setTimeout(pollInventory, 10000);
+    window.setTimeout(pollInventory, 5000);
   };
-  window.setTimeout(pollInventory, 10000);
+  window.setTimeout(pollInventory, 5000);
 }
 
 const workflowForm = document.getElementById('workflow-settings');
@@ -279,4 +412,101 @@ if (flowPicker) {
   const form = flowPicker.form;
   form.querySelector('[data-open-flow]').hidden = true;
   flowPicker.addEventListener('change', () => form.requestSubmit());
+}
+
+const dependencyDialog = document.querySelector('[data-dependency-review]');
+if (dependencyDialog) {
+  document.querySelector('[data-review-open]').onclick = () => dependencyDialog.showModal();
+  dependencyDialog.querySelector('[data-review-close]').onclick = () => dependencyDialog.close();
+  for (const form of dependencyDialog.querySelectorAll('form')) {
+    const select = form.elements.provider;
+    const fields = form.querySelector('[data-new-provider]');
+    const update = () => {
+      fields.hidden = fields.disabled = select.value !== '+';
+      form.elements.name.required = !fields.disabled;
+    };
+    select.addEventListener('change', update);
+    update();
+  }
+  dependencyDialog.showModal();
+}
+
+document.querySelectorAll('.dependency-topology a[href^="#connection-"], .map-detail a[href^="#docker-logs-"]').forEach(link => {
+  link.addEventListener('click', () => {
+    const target = document.getElementById(link.getAttribute('href').slice(1));
+    const details = target?.closest('details');
+    if (details) details.open = true;
+  });
+});
+
+// Export the complete SVG, including connections outside the scroll viewport.
+document.addEventListener('click', async event => {
+  const button = event.target.closest('[data-export-graph]');
+  if (!button) return;
+  const figure = button.closest('figure');
+  const source = figure.querySelector('svg');
+  const status = figure.querySelector('[data-export-status]');
+  button.disabled = true;
+  let svgUrl;
+  try {
+    const copy = source.cloneNode(true);
+    const originals = source.querySelectorAll('*');
+    const attributes = ['fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'paint-order',
+      'font-size', 'font-weight', 'font-family', 'text-anchor'];
+    copy.querySelectorAll('*').forEach((el, i) => {
+      const style = getComputedStyle(originals[i]);
+      for (const attr of attributes) el.setAttribute(attr, style.getPropertyValue(attr));
+      el.removeAttribute('href');
+    });
+    const bounds = source.viewBox.baseVal;
+    const scale = Math.min(2, 8192 / bounds.width, 8192 / bounds.height,
+      Math.sqrt(16000000 / (bounds.width * bounds.height)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(bounds.width * scale);
+    canvas.height = Math.ceil(bounds.height * scale);
+    svgUrl = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(copy)], {type: 'image/svg+xml'}));
+    const img = new Image();
+    img.src = svgUrl;
+    await img.decode();
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!png) throw new Error('PNG unavailable');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(png);
+    link.download = 'service-dependency-graph.png';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    status.textContent = '';
+  } catch {
+    status.textContent = 'PNG export failed. Try downloading the graph again.';
+  } finally {
+    if (svgUrl) URL.revokeObjectURL(svgUrl);
+    button.disabled = false;
+  }
+});
+
+const connectionRows = document.querySelector('[data-connection-rows]');
+if (connectionRows) {
+  const addButton = connectionRows.parentElement.querySelector('[data-add-link]');
+  addButton.addEventListener('click', () => {
+    const row = connectionRows.firstElementChild.cloneNode(true);
+    row.querySelectorAll('select').forEach(select => { select.value = ''; });
+    connectionRows.append(row);
+    row.querySelector('select').focus();
+  });
+  connectionRows.addEventListener('click', event => {
+    const button = event.target.closest('[data-discard-link]');
+    if (!button) return;
+    const row = button.closest('.service-link-row');
+    if (connectionRows.childElementCount > 1) {
+      row.remove();
+      addButton.focus();
+    } else {
+      row.querySelectorAll('select').forEach(select => { select.value = ''; });
+      row.querySelector('select').focus();
+    }
+  });
 }

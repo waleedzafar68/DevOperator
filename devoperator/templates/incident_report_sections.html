@@ -1,0 +1,23 @@
+{% if run.report %}
+{% set sections = run.report|incident_report_sections %}
+<section class="incident-report" aria-label="Incident report"{% if email_report %} style="font-family:system-ui,sans-serif;color:#172235;max-width:680px"{% endif %}>
+  <section class="incident-report-lead"{% if email_report %} style="background:#122434;color:#ffffff;border-radius:10px;padding:20px"{% endif %}>
+    <div>
+      <h3>Issue</h3>
+      <div class="investigation-summary">{{ sections[0][1]|findings_html }}</div>
+    </div>
+    <div class="incident-priority"{% if email_report %} style="margin-top:14px"{% endif %}>
+      <span>Priority</span>
+      <strong>{{ run.report.priority }}</strong>
+    </div>
+  </section>
+  <div class="incident-report-grid">
+    {% for title, content in sections[1:] %}
+    <section class="incident-report-field {{ 'incident-remediation' if title == 'Remediation Suggestions' }}"{% if email_report %} style="padding:12px 4px;border-bottom:1px solid #d7e0eb"{% endif %}>
+      <h3>{{ title }}</h3>
+      <div class="investigation-summary">{{ content|findings_html }}</div>
+    </section>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}

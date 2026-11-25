@@ -1,0 +1,25 @@
+{% extends 'base.html' %}
+{% block title %}Investigations · DevOperator{% endblock %}
+{% block body %}
+<main class="connector-page operator-page">
+  <a class="back-link" href="{{ url_for('dashboard') }}">← Connectors</a>
+  <h1>Investigations</h1>
+  <div id="investigation-list">
+    {% for heading, items, empty in [('In progress', active, 'No queued or running investigations.'), ('Recently finished', recent, 'No finished investigations.')] %}
+    <section class="connector-card">
+      <h2>{{ heading }} · {{ items|length }}</h2>
+      {% if items %}
+      <div class="table-scroll"><table>
+        <thead><tr><th>Flow</th><th>Environment</th><th>Trigger</th><th>Status</th><th>Requested (UTC)</th></tr></thead>
+        <tbody>{% for run in items %}<tr>
+          <td><a href="{{ url_for('investigation_run', connector_id=run.connector_id, run_id=run.id) }}">{{ run.flow }} · {{ run.id[:8] }}</a><br>{{ run.connector }}</td>
+          <td>{{ run.environment }}</td><td>{{ 'Automatic' if run.actor == 'Automatic investigation' else 'Manual · ' ~ run.actor }}</td>
+          <td>{{ run.status|capitalize }}</td><td>{{ run.created_at }}</td>
+        </tr>{% endfor %}</tbody>
+      </table></div>
+      {% else %}<p>{{ empty }}</p>{% endif %}
+    </section>
+    {% endfor %}
+  </div>
+</main>
+{% endblock %}

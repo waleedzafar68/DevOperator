@@ -143,6 +143,17 @@ class InvestigationTests(unittest.TestCase):
         self.assertNotIn('user:pass', str(result))
         self.assertNotIn('synthetic-', str(result))
 
+    def test_docker_log_redaction_preserves_safe_context(self):
+        output = (b'0 0 false\n2026-11-24T00:00:00Z timeout for synthetic@example.test from 192.0.2.15\n'
+                  b'customer_phone="+1 (202) 555-0174"\n'
+                  b'webhook=https://hooks.slack.com/services/T123/B456/secret-value\n'
+                  b'{"event":"dependency_config","env_key":"PAYMENTS_API_URL","value":"never-include-value"}\n')
+        lines = docker.parse_evidence(output, 20)['lines']
+        self.assertIn('timeout', lines[0])
+        self.assertIn('PAYMENTS_API_URL', lines[-1])
+        for value in ('synthetic@example.test', '192.0.2.15', '555-0174', 'secret-value', 'never-include-value'):
+            self.assertNotIn(value, '\n'.join(lines))
+
     def test_changed_log_destination_keeps_logs_out_of_worker_and_model(self):
         self.snapshot['inventory']['containers'].append({'id': '1' * 64, 'name': 'orders'})
         settings = self.store.save_settings(self.connector, paused=False, model='',

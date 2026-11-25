@@ -30,6 +30,25 @@ class ReportDeliveryTests(ConnectorFixture, unittest.TestCase):
                     channel='slack', label='On-call', webhook=self.url)
         return self.client.post('/settings/reports', data={**data, **updates})
 
+    def test_structured_preview_shows_actions_without_duplicate_model_narrative(self):
+        store = InvestigationStore(self.registry)
+        run = store.enqueue(self.connector, self.metadata['revision'], 'operator', {
+            'last_success': datetime.now(timezone.utc).isoformat(), 'inventory': {'containers': []},
+        })
+        store.finish(dict(store.claim()), payload={'context': {'evidence_id': 'docker-inventory'}}, summary=(
+            '## Issue\nCheckout calls failed [docker-inventory].\n\n'
+            '## Potential Cause\nUnknown. No upstream timestamps.\n\n'
+            '## Remediation Suggestions\n1. Check the upstream health probe.\n2. Verify checkout end to end.\n\n'
+            '## Observed Evidence\nModel-only working notes.'
+        ))
+        path = self.report.rsplit('/', 2)[0] + f"/{run['id']}/report"
+        preview = self.client.get(path)
+        self.assertEqual(preview.status_code, 200)
+        self.assertIn(b'Checkout calls failed', preview.data)
+        self.assertIn(b'<li>Verify checkout end to end.</li>', preview.data)
+        self.assertNotIn(b'Model-only working notes.', preview.data)
+        self.assertTrue(self.client.get(path + '.pdf').data.startswith(b'%PDF'))
+
     def test_settings_and_scoped_report(self):
         self.assertEqual(self.configure().status_code, 303)
         self.assertEqual(self.configure(environment='production', label='Prod').status_code, 303)
@@ -55,12 +74,43 @@ class ReportDeliveryTests(ConnectorFixture, unittest.TestCase):
             self.assertEqual(send.call_count, 1)
             self.assertEqual(self.client.post(self.report, data={**post, 'attempt': 'b' * 32}).status_code, 502)
             with patch('devoperator.investigation.time', return_value=time() + RESULT_SECONDS + 1):
-                self.assertEqual(self.client.post(self.report, data=post).status_code, 409)
+                self.assertEqual(self.client.post(self.report, data=post).status_code, 303)
             self.assertEqual(send.call_count, 2)
 
     def test_config_requires_csrf_and_valid_endpoint(self):
         self.assertEqual(self.configure(csrf='').status_code, 400)
         self.assertEqual(self.configure(webhook='https://elsewhere.example/services/no').status_code, 400)
+
+    def test_worker_sends_new_success_once_to_enabled_matching_destinations(self):
+        self.assertEqual(self.configure().status_code, 303)
+        self.assertEqual(self.configure(label='Production', environment='production', auto_send='1').status_code, 303)
+        with closing(self.registry.connect()) as db:
+            dest = db.execute("SELECT id FROM report_destinations WHERE label='On-call'").fetchone()['id']
+        form = {'csrf': self.csrf(self.client), 'update': dest}
+        self.assertEqual(self.client.post('/settings/reports', data={**form, 'auto_send': '1'}).status_code, 303)
+        tick = self.client.application.extensions['connector_services']['extra_tick']
+        store = InvestigationStore(self.registry)
+        def finish(actor):
+            store.enqueue(self.connector, self.metadata['revision'], actor, {
+                'last_success': datetime.now(timezone.utc).isoformat(), 'inventory': {'containers': []}})
+            store.finish(dict(store.claim()), summary='New findings')
+        with patch('devoperator.report_delivery.requests.post') as send:
+            send.return_value.__enter__.return_value.status_code = 202
+            self.assertFalse(tick())  # Existing result predates opt-in.
+            finish('operator')
+            self.assertTrue(tick())
+            self.assertFalse(tick())
+            finish('Automatic investigation')
+            send.return_value.__enter__.return_value.status_code = 503
+            self.assertTrue(tick())
+            self.assertFalse(tick())
+            self.assertEqual(self.client.post('/settings/reports', data=form).status_code, 303)
+            finish('operator')
+            self.assertFalse(tick())
+            self.assertEqual(send.call_count, 2)
+        with closing(self.registry.connect()) as db:
+            deliveries = db.execute('SELECT label,status FROM report_deliveries').fetchall()
+        self.assertCountEqual([tuple(row) for row in deliveries], [('On-call','accepted'), ('On-call','unconfirmed')])
 
     def test_teams_card_and_email_alternative(self):
         teams = 'https://test.environment.api.powerplatform.com/powerautomate/workflows/test/triggers/manual'
@@ -85,6 +135,11 @@ class ReportDeliveryTests(ConnectorFixture, unittest.TestCase):
             smtp.starttls.assert_called_once()
             smtp.login.assert_called_once_with('bot', 'secret')
             message = smtp.send_message.call_args.args[0]
+            attachment = next(message.iter_attachments())
+            self.assertEqual(attachment.get_content_type(), 'application/pdf')
+            stored = self.client.get(self.report + '.pdf')
+            self.assertEqual(stored.data, attachment.get_payload(decode=True))
+            self.assertTrue(stored.data.startswith(b'%PDF-'))
             self.assertEqual(message['To'], 'oncall@example.org')
             self.assertIn('ran out of memory', message.get_body(('plain',)).get_content())
             self.assertIn('<p>The worker ran out of memory.</p>', message.get_body(('html',)).get_content())

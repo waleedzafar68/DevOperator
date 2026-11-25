@@ -66,10 +66,10 @@ class InvestigationHistoryTests(ConnectorFixture, unittest.TestCase):
         self.assertEqual(self.client.get(detail.replace(path, other, 1)).status_code, 404)
         with patch('devoperator.investigation.time', return_value=time() + RESULT_SECONDS + 1):
             before_cleanup = self.client.get(feed).json
-            self.assertIsNone(before_cleanup['summary'])
+            self.assertIn('Fixture finding', before_cleanup['summary'])
             self.assertIsNone(before_cleanup['evidence'])
             store.claim()
             expired = self.client.get(detail)
             self.assertEqual(expired.status_code, 200)
             self.assertIn(b'expired', expired.data)
-            self.assertNotIn(b'Fixture finding', expired.data)
+            self.assertIn(b'Fixture finding', expired.data)

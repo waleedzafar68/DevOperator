@@ -56,16 +56,20 @@ def _read_docker(connector, settings, adapters, key_path, ssh_networks):
     return {'containers': adapter.inventory()}, None
 
 
-def collect_docker_evidence(registry, job, scope, key_path, ssh_networks):
+def collect_docker_evidence(registry, job, scope, key_path, ssh_networks, trace=None):
     settings = registry.managed(job['connector_id'])
     if not settings or not settings['host_key'] or settings['revision'] != scope['connection']:
         return {'status': 'unavailable', 'reason': 'The managed SSH connection changed. Review the connector log settings.'}
-    end = int(time())
+    end = int(job.get('created_at') or time())
     start = end - scope['minutes'] * 60
     try:
         connection = approved_ssh(settings, ssh_networks)
         evidence = managed_ssh.docker_evidence(
             connection, settings['host_key'], key_path, scope['id'], scope['container'], start, end, scope['limit'],
+            **({'project': scope['project']} if scope.get('diagnostics') or scope.get('discover_env') else {}),
+            **({'checks': scope['diagnostics']} if scope.get('diagnostics') else {}),
+            **({'discover_env': True, 'url_inventory': scope.get('url_inventory', [])} if scope.get('discover_env') else {}),
+            recent_logs=scope.get('recent_logs', True), legacy_inspect=scope.get('legacy_inspect', True), trace=trace,
         )
     except (InventoryUnavailable, ValueError) as error:
         return {'status': 'unavailable', 'reason': str(error)}

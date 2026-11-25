@@ -2,9 +2,11 @@ import base64
 import binascii
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import subprocess
+import shlex
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Timer
@@ -17,6 +19,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .docker import INVENTORY_COMMAND, MAX_LOG_OUTPUT, InventoryUnavailable, evidence_command, parse_evidence, parse_inventory
+from .docker import diagnostic_command
+from .dependencies import ENVIRONMENT_KEY
 
 
 IDENTITY_FIELDS = ('host', 'port', 'username')
@@ -170,15 +174,131 @@ def _credential(settings, key_path, using_password):
         raise InventoryUnavailable('The SSH credential could not be read. Contact the DevOperator administrator.') from error
 
 
-def docker_evidence(settings, host_key, key_path, identity, name, start, end, limit):
+URL_KEYS = ('APP_URL', 'API_URL', 'VITE_URL', 'VITE_API_URL', 'VITE_API_BASE_URL', 'VITE_BACKEND_URL',
+            'NEXT_PUBLIC_API_URL', 'REACT_APP_API_URL', 'BACKEND_URL', 'FRONTEND_URL')
+
+# Executed on the VM. stdout can contain only an approved key and a known service.
+URL_MATCH_SCRIPT = """
+import json, re, sys
+from urllib.parse import urlsplit
+rows, vm = json.loads(sys.argv[1])
+urls = {}
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    key, _, value = json.loads(line).partition('=')
+    try:
+        u = urlsplit(value.strip())
+        if u.username or u.password or (u.scheme and u.scheme not in ('http','https')):
+            continue
+        urls[key] = (u.hostname, u.port or (443 if u.scheme == 'https' else 80), u.path)
+    except ValueError:
+        continue
+for key, (host, port, path) in urls.items():
+    if key == 'APP_URL':
+        continue  # The application's public origin provides context for a client API URL.
+    targets = {r['service'] for r in rows if host and host in (r['service'].lower(), r['name'].lower())}
+    if not targets and host == vm.lower():
+        targets = {r['service'] for r in rows if re.search(r':' + str(port) + r'->', r['ports'])}
+    if not targets and key.startswith(('VITE_', 'REACT_APP_', 'NEXT_PUBLIC_')) and (
+            not host or (host, port) == urls.get('APP_URL', ())[:2]) and re.match(r'^/api(?:/|$)', path):
+        targets = {r['service'] for r in rows if r['service'].lower() in ('api','backend')}
+    if len(targets) == 1:
+        print(key, targets.pop())
+"""
+
+
+def docker_evidence(settings, host_key, key_path, identity, name, start, end, limit, *, checks=(), project='',
+                    recent_logs=True, legacy_inspect=True, trace=None, discover_env=False, url_inventory=()):
     command = evidence_command(identity, name, start, end, limit)
     if settings['auth_method'] != 'password':
         raise InventoryUnavailable('Scoped Docker logs require a managed SSH password connection.')
     credential = _credential(settings, key_path, True)
-    output = _pinned_command(
-        settings, host_key, command, password=credential.decode(), max_bytes=MAX_LOG_OUTPUT,
-    )
-    return parse_evidence(output, limit, credential)
+    def execute(command, cap):
+        if not trace:
+            return _pinned_command(settings, host_key, command, password=credential.decode(), max_bytes=cap)
+        trace('$ ' + command)
+        pending = b''
+        private = False
+
+        def stream(chunk):
+            nonlocal pending, private
+            pending += chunk
+            lines = pending.split(b'\n')
+            pending = lines.pop()
+            visible = []
+            for line in lines:
+                if b'-----BEGIN ' in line:
+                    private = True
+                if private:
+                    if b'-----END ' in line:
+                        private = False
+                    continue
+                safe = parse_evidence(b'0 0 false\n' + line, 1, credential)['lines']
+                visible.extend(safe)
+            if visible:
+                trace('\n'.join(visible))
+
+        try:
+            output = _pinned_command(settings, host_key, command, password=credential.decode(),
+                                     max_bytes=cap, on_output=stream)
+        except InventoryUnavailable:
+            trace('Command unavailable.')
+            raise
+        stream(b'\n')
+        trace('Command finished.')
+        return output
+
+    evidence = {'status': 'collected', 'lines': []}
+    if recent_logs:
+        if not legacy_inspect:
+            guard, _, logs = command.split(' && ', 2)
+            command = guard + ' && ' + logs
+        output = execute(command, MAX_LOG_OUTPUT)
+        if legacy_inspect:
+            evidence = parse_evidence(output, limit, credential)
+        else:
+            parsed = parse_evidence(b'0 0 false\n' + output, limit, credential)
+            evidence.update({key: parsed[key] for key in ('lines', 'truncated', 'tail_limit_reached')})
+    if discover_env:
+        # Split inside Docker's template so values never reach SSH, including multiline values.
+        guard = diagnostic_command(identity, name, project, start, end, ())
+        template = '{{range .Config.Env}}{{println (index (split . "=") 0)}}{{end}}'
+        key_filter = "/^[A-Za-z][A-Za-z0-9_]*$/ && /_/ && length <= 95 && ++n <= 128"
+        pipeline = f'docker inspect --format {shlex.quote(template)} {identity} | awk {shlex.quote(key_filter)}'
+        key_command = f'{guard} && bash -o pipefail -c {shlex.quote(pipeline)}'
+        try:
+            keys = execute(key_command, 16384).decode('ascii').splitlines()
+            evidence['environment_keys'] = [key for key in keys if ENVIRONMENT_KEY.fullmatch(key)][:128]
+        except (InventoryUnavailable, UnicodeError):
+            evidence['environment_keys_unavailable'] = True
+        if url_inventory and set(evidence.get('environment_keys', ())).intersection(URL_KEYS):
+            template = ('{{range .Config.Env}}{{$k := index (split . "=") 0}}{{if eq $k '
+                        + ' '.join(json.dumps(k) for k in URL_KEYS) + '}}{{println (json .)}}{{end}}{{end}}')
+            args = json.dumps([url_inventory, settings['host']])
+            pipe = (f'docker inspect --format {shlex.quote(template)} {identity} | '
+                    f'python3 -c {shlex.quote(URL_MATCH_SCRIPT)} {shlex.quote(args)}')
+            try:
+                # Keep the pipeline and its private inventory arguments out of the live console.
+                result = _pinned_command(settings, host_key, f'{guard} && bash -o pipefail -c {shlex.quote(pipe)}',
+                                         password=credential.decode(), max_bytes=4096)
+                services = {row['service'] for row in url_inventory}
+                evidence['url_targets'] = {key: peer for line in result.decode().splitlines()
+                                           if len(parts := line.split()) == 2 for key, peer in [parts]
+                                           if key in URL_KEYS and peer in services}
+                if trace:
+                    trace('Matched application URL settings to flow services: ' + str(evidence['url_targets']))
+            except (InventoryUnavailable, UnicodeError):
+                evidence['url_targets_unavailable'] = True
+    if checks:
+        command = diagnostic_command(identity, name, project, start, end, checks)
+        try:
+            raw = execute(command, 65536)
+            lines = parse_evidence(b'0 0 false\n' + raw, 160, credential)['lines']
+            evidence['diagnostic_lines'] = lines or ['No diagnostic observations returned.']
+        except InventoryUnavailable:
+            evidence['diagnostic_lines'] = ['Diagnostic checks unavailable.']
+    return evidence
 
 
 def key_inventory(settings, host_key, private):
@@ -220,7 +340,7 @@ def password_inventory(settings, host_key, password):
     return _pinned_command(settings, host_key, INVENTORY_COMMAND, password=password)
 
 
-def _pinned_command(settings, host_key, command, *, password, max_bytes=MAX_INVENTORY_BYTES):
+def _pinned_command(settings, host_key, command, *, password, max_bytes=MAX_INVENTORY_BYTES, on_output=None):
     host, port = settings['host'], settings['port']
     kind, encoded = host_key.split()
     with paramiko.SSHClient() as client:
@@ -245,14 +365,14 @@ def _pinned_command(settings, host_key, command, *, password, max_bytes=MAX_INVE
         try:
             _, stdout, _ = client.exec_command(command, timeout=5)
             stdout.channel.shutdown_write()
-            return read_channel(stdout.channel, max_bytes)
+            return read_channel(stdout.channel, max_bytes, on_output=on_output)
         except (OSError, EOFError, paramiko.SSHException) as error:
             raise InventoryUnavailable('SSH authenticated, but the Docker inventory command did not complete.') from error
         finally:
             timeout.cancel()
 
 
-def read_channel(channel, max_bytes=MAX_INVENTORY_BYTES):
+def read_channel(channel, max_bytes=MAX_INVENTORY_BYTES, *, on_output=None):
     output = bytearray()
     size = 0
     deadline = monotonic() + 10
@@ -261,6 +381,8 @@ def read_channel(channel, max_bytes=MAX_INVENTORY_BYTES):
             data = channel.recv(65536)
             output.extend(data)
             size += len(data)
+            if on_output and size <= max_bytes:
+                on_output(data)
         if channel.recv_stderr_ready():
             size += len(channel.recv_stderr(65536))
         if size > max_bytes:

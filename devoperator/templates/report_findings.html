@@ -1,5 +1,10 @@
-<h2>{{ record.name }}</h2>
-<p>{{ environment }} · Flow <strong>{{ run.flow_name or run.flow_id }}</strong></p>
-<p>Run <code>{{ run.id }}</code> · Finished <time datetime="{{ run.finished_at }}">{{ run.finished_at }}</time></p>
+<header class="incident-report-context">
+  <h2>{{ run.flow_name or record.name }}</h2>
+  {% if run.flow_name or environment %}<p>{% if run.flow_name %}{{ record.name }}{% if environment %} · {% endif %}{% endif %}{{ environment|capitalize }}</p>{% endif %}
+  <p>Run <code title="{{ run.id }}">{{ run.id[:8] }}</code> · Finished <time datetime="{{ run.finished_at }}">{{ run.finished_at|replace('T', ' ')|replace('+00:00', ' UTC') }}</time></p>
+</header>
+{% include 'incident_report_sections.html' %}
+{% if not run.report or not run.report.structured_findings %}
 <h3>Findings</h3>
 <div class="investigation-summary">{{ run.summary|findings_html }}</div>
+{% endif %}

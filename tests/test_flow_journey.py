@@ -7,6 +7,29 @@ from test_connectors import ConnectorFixture
 
 
 class SharedVMFlowTests(ConnectorFixture, TestCase):
+    def test_operator_can_connect_and_disconnect_services_in_one_flow(self):
+        path = self.save('Shared VM', 'noodleflow').location
+        ops = self.client.application.extensions['connector_services']['operations']
+        ops.enqueue(int(path.split('/')[-1]))
+        ops.finish(ops.claim(), inventory={'containers': [
+            dict(name=name, service=name, project=project, id=prefix * 64, state='running')
+            for name, project, prefix in [('frontend','dev','a'), ('backend','dev','b'), ('other','prod','c')]
+        ]})
+        saved = self.post(path + '/ai', flow_id='new', name='Dev', project='dev', environment='development')
+        editor = saved.location
+        values = dict(edit_service_links='1', link_caller='frontend', link_target='backend')
+        self.assertEqual(self.post(editor, **dict(values, link_target='other')).status_code, 400)
+        batch = dict(values, link_caller=['frontend', 'backend', 'frontend'], link_target=['backend', 'frontend', 'backend'])
+        self.assertEqual(self.post(editor, **batch, **{'service_role:frontend': 'Worker'}).status_code, 303)
+        self.assertIn(b'backend to frontend', self.client.get(editor).data)
+        self.assertEqual(self.client.get(editor).data.count(b'aria-label="frontend to backend'), 1)
+        self.assertIn(b'data-role="worker"', self.client.get(editor).data)
+        self.assertEqual(self.post(editor, **{'service_role:frontend': 'Invalid'}).status_code, 400)
+        self.assertIn(b'frontend to backend', self.client.get(editor).data)
+        self.assertEqual(self.post(editor, edit_service_links='1', remove_link='0', **{'service_role:frontend': ''}).status_code, 303)
+        self.assertIn(b'data-role="frontend"', self.client.get(editor).data)
+        self.assertNotIn(b'frontend to backend', self.client.get(editor).data)
+
     def post(self, path, **values):
         return self.client.post(path, data={'csrf': self.csrf(self.client), **values})
 
@@ -55,12 +78,18 @@ class SharedVMFlowTests(ConnectorFixture, TestCase):
         ]})
         def create_flow(name, project, environment):
             saved = self.post(path + '/ai', flow_id='new', name=name, project=project, environment=environment,
-                              per_container_lines='250')
+                              per_container_lines='250', dependency_peers=f'{environment}-payments')
             self.assertEqual(saved.status_code, 303, saved.data)
             return parse_qs(urlsplit(saved.location).query)['flow_id'][0]
 
         stage = create_flow('Staging service', 'app-stage', 'staging')
         main = create_flow('Main service', 'app', 'production')
+        stage_editor = self.client.get(path + '/ai', query_string={'flow_id': stage}).data
+        self.assertIn(b'staging-payments', stage_editor)
+        self.assertNotIn(b'production-payments', stage_editor)
+        main_editor = self.client.get(path + '/ai', query_string={'flow_id': main}).data
+        self.assertIn(b'production-payments', main_editor)
+        self.assertNotIn(b'staging-payments', main_editor)
         page = self.client.get(path, query_string={'flow_id': stage})
         self.assertIn(b'stage-api', page.data)
         self.assertNotIn(b'main-api', page.data)
@@ -73,6 +102,10 @@ class SharedVMFlowTests(ConnectorFixture, TestCase):
         self.assertEqual(self.post(path + '/investigate', flow_id='default', preview=token).status_code, 404)
         run = self.post(path + '/investigate', flow_id=stage, preview=token)
         self.assertEqual(run.status_code, 303)
+        listing = self.client.get('/investigations').data
+        self.assertIn(run.location.encode(), listing)
+        self.assertIn(b'Manual', listing)
+        self.assertIn(b'Queued', listing)
         guidance = run.location + '/guidance'
         self.assertIn(b'Steer this investigation', self.client.get(run.location).data)
         self.assertEqual(self.client.post(guidance, data={'focus': 'Review health.'}).status_code, 400)
@@ -84,11 +117,15 @@ class SharedVMFlowTests(ConnectorFixture, TestCase):
                   for key in ('connector_revision', 'flow_revision')}
         self.assertEqual(self.post(delete_path, flow_id=stage, **fields).status_code, 409)
         self.assertTrue(services['extra_tick']())
+        self.assertIn(b'Succeeded', self.client.get('/investigations').data)
         self.assertEqual(analyze.call_args.args[0]['operator_guidance'], ['Review health.'])
         self.assertEqual(self.post(guidance, focus='Review health again.').status_code, 409)
         context = analyze.call_args.args[0]['context']
         self.assertEqual([row['name'] for row in context['containers']], ['stage-api'])
-        self.assertIn(b'Reviewed staging.', self.client.get(run.location).data)
+        completed = self.client.get(run.location).data
+        for text in (b'Reviewed staging.', b'Service dependencies', b'Potential Cause',
+                     b'Remediation Suggestions', b'Impacted Services', b'Unassigned'):
+            self.assertIn(text, completed)
         self.assertEqual(self.client.get('/api' + path + '/investigation', query_string={'flow_id': main}).status_code, 404)
         self.assertEqual(self.post(delete_path, flow_id='default', **fields).status_code, 404)
         self.assertEqual(self.post(path + '/ai', flow_id=stage, name='Renamed staging', project='app-stage',

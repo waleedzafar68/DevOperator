@@ -18,6 +18,7 @@
       {% if can_create and inventory.mode != 'demo' %}
       <a class="add-connector" href="{{ url_for('connector_form', _method='GET') }}">+ Add connector</a>
       {% endif %}
+      {% if inventory.mode != 'demo' %}<a class="nav-link" href="{{ url_for('investigation_list') }}">Investigations</a>{% endif %}
       {% if can_manage_ai %}
       <span class="nav-caption settings-nav-group">Settings</span>
       <a class="nav-link" href="{{ url_for('ai_settings') }}">AI configuration</a>
@@ -76,6 +77,7 @@
           {% if can_edit_flow|default(can_edit) and not (flows and metadata.kind == 'docker_ssh') %}<a class="button" href="{{ url_for('connector_ai', connector_id=active.id, flow_id=selected_flow) }}">AI workflow</a>{% endif %}
         </div>
       </section>
+      <div class="dashboard-context">
       {% if flows and metadata.kind == 'docker_ssh' %}
       <section class="setup-card flow-switcher" aria-label="Investigation flows">
         {% if request.args.get('deleted') == '1' %}<p role="status">Flow deleted.</p>{% endif %}
@@ -138,6 +140,7 @@
         </div>
       </section>
       {% endif %}
+      </div>
       {% if metadata and (metadata.config.logs_url or metadata.config.metrics_url) %}
       <section class="connector-links" aria-label="Observability links">
         {% if metadata.config.logs_url %}<a class="button" href="{{ metadata.config.logs_url }}" target="_blank" rel="noopener noreferrer">Open logs</a>{% endif %}
@@ -202,6 +205,7 @@
       </details>
       {% endif %}
 
+      <div id="live-container-panel" {% if active and provider.key == 'docker_ssh' and background and metadata.enabled %}data-live-inventory="{{ url_for('dashboard', connector_id=active.id, flow_id=selected_flow) }}"{% endif %}>
       {% if inventory.error and inventory.checked_at %}
       <p class="inventory-notice" role="status">Showing the last successful inventory. {{ inventory.error }}</p>
       {% elif metadata and not metadata.enabled and inventory.checked_at %}
@@ -239,7 +243,7 @@
           <article><span><i class="dot amber"></i>Needs attention</span><strong>{{ counts.attention }}</strong></article>
           <article><span><i class="dot"></i>Stopped</span><strong>{{ counts.stopped }}</strong></article>
         </section>
-        <section class="inventory" aria-labelledby="containers-heading" {% if active and background and metadata.enabled %}data-live-inventory="{{ url_for('dashboard', connector_id=active.id, flow_id=selected_flow) }}" data-latest-run="{{ investigation.id if investigation else '' }}"{% endif %}>
+        <section class="inventory" aria-labelledby="containers-heading">
           {% set selectable = can_investigate and ai_overview.model_available and inventory.checked_at and not inventory.error and not inventory.stale and (not investigation or investigation.status not in ['queued', 'running']) %}
           <div class="table-heading">
             <div><h2 id="containers-heading">Containers</h2><p id="container-count">{{ inventory.containers|length }} shown</p></div>
@@ -288,6 +292,8 @@
           <p id="no-containers" class="no-containers" {% if inventory.containers %}hidden{% endif %}>{{ 'No containers match your filters.' if inventory.containers else 'No containers in this project.' if workflow and workflow.project else 'This VM has no containers.' }}</p>
         </section>
       {% endif %}
+      </div>
+      <div id="live-run-history">
       {% if investigation_history %}
       <section class="setup-card history" aria-labelledby="investigation-heading">
         <h2 id="investigation-heading">Read-only investigation</h2>
@@ -302,6 +308,7 @@
         </details>
       </section>
       {% endif %}
+      </div>
       {% if (not selected_flow or selected_flow == 'default') and (recovery_target or recovery_actions) %}
       <section class="setup-card history" aria-labelledby="recovery-heading">
         <h2 id="recovery-heading">Staging recovery</h2>

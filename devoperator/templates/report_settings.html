@@ -1,42 +1,65 @@
 {% extends 'base.html' %}
 {% block title %}Report destinations · DevOperator{% endblock %}
 {% block body %}
-<main class="connector-page">
+<main class="report-settings">
   <a class="back-link" href="{{ url_for('dashboard') }}">← Connectors</a>
-  <article class="connector-card">
+  <header class="report-heading">
     <h1>Report destinations</h1>
-    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
-    {% for dest in destinations %}
-    <form method="post">
-      <input type="hidden" name="csrf" value="{{ session.csrf }}">
-      <p><strong>{{ dest.label }}</strong> · {{ channels[dest.channel] }} · {{ dest.name }} · {{ dest.team }} / {{ dest.environment }}
-        <button class="button" name="remove" value="{{ dest.id }}">Remove</button></p>
-    </form>
-    {% else %}<p>No destinations configured.</p>{% endfor %}
-    {% if connectors %}
-    <h2>Add destination</h2>
-    <form method="post" class="connector-form" autocomplete="off">
-      <input type="hidden" name="csrf" value="{{ session.csrf }}">
-      <label>Destination name <input name="label" required maxlength="80" placeholder="Staging on-call"></label>
-      <label>Connector <select name="connector_id">{% for item in connectors %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select></label>
-      <label>Flow environment <select name="environment">{% for env in environments %}<option>{{ env }}</option>{% endfor %}</select></label>
-      <label>Delivery channel <select name="channel" id="report-channel">{% for key, name in channels.items() %}<option value="{{ key }}">{{ name }}</option>{% endfor %}</select></label>
-      <fieldset class="provider-fields" data-report-fields="webhook"><legend>Teams or Slack</legend>
-        <label>Webhook URL <input name="webhook" type="password" autocomplete="new-password"></label>
-        <p>Use a Teams workflow that accepts requests from anyone with the URL, or a Slack incoming webhook for the receiving channel.</p>
-      </fieldset>
-      <fieldset class="provider-fields" data-report-fields="email"><legend>Email settings</legend>
-        <p>Use an SMTP server that supports STARTTLS.</p>
-        <label>SMTP hostname <input name="host"></label>
-        <label>Port <input name="port" type="number" min="1" max="65535" value="587"></label>
-        <label>Sender email address <input name="sender" type="email"></label>
-        <label>Recipient email address <input name="recipient" type="email"></label>
-        <label>SMTP username <input name="username"></label>
-        <label>SMTP password <input name="password" type="password" autocomplete="new-password"></label>
-      </fieldset>
-      <button class="button" type="submit">Add destination</button>
-    </form>
-    {% else %}<p>Add a connector to configure its report destinations.</p>{% endif %}
-  </article>
+    <p>Choose where to send investigation findings for each connector and environment.</p>
+  </header>
+  <div class="report-grid">
+    <section aria-labelledby="saved-heading">
+      <h2 id="saved-heading">Saved destinations</h2>
+      {% for dest in destinations %}
+      <form method="post" class="destination-card">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <div class="destination-title"><h3>{{ dest.label }}</h3><span>{{ channels[dest.channel] }}</span></div>
+        <dl>
+          <div><dt>Connector</dt><dd>{{ dest.name }}</dd></div>
+          <div><dt>Environment</dt><dd>{{ dest.environment|capitalize }}</dd></div>
+          {% if dest.team %}<div><dt>Team</dt><dd>{{ dest.team }}</dd></div>{% endif %}
+        </dl>
+        <label class="report-check"><input type="checkbox" name="auto_send" value="1" {% if dest.auto_since %}checked{% endif %}> Auto-send successful reports</label>
+        <div class="destination-actions">
+          <button class="button" name="update" value="{{ dest.id }}">Save changes</button>
+          <button class="button remove-destination" name="remove" value="{{ dest.id }}">Remove</button>
+        </div>
+      </form>
+      {% else %}<p class="destination-card">No destinations configured.</p>{% endfor %}
+    </section>
+    <section aria-labelledby="add-heading">
+      <h2 id="add-heading">Add destination</h2>
+      {% if connectors %}
+      <form method="post" class="destination-card destination-editor" autocomplete="off">
+        {% if error %}<p class="error-message" role="alert">{{ error }}</p>{% endif %}
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <div class="report-fields">
+          <label>Destination name <input name="label" required maxlength="80" placeholder="Staging on-call"></label>
+          <label>Delivery channel <select name="channel" id="report-channel">{% for key, name in channels.items() %}<option value="{{ key }}">{{ name }}</option>{% endfor %}</select></label>
+          <label>Connector <select name="connector_id">{% for item in connectors %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select></label>
+          <label>Flow environment <select name="environment">{% for env in environments %}<option value="{{ env }}">{{ env|capitalize }}</option>{% endfor %}</select></label>
+        </div>
+        <fieldset data-report-fields="webhook"><legend>Webhook connection</legend>
+          <label>Webhook URL <input name="webhook" type="password" autocomplete="new-password"></label>
+          <p>Use a Teams workflow URL or a Slack incoming webhook for the receiving channel.</p>
+        </fieldset>
+        <fieldset data-report-fields="email"><legend>Email connection</legend>
+          <div class="report-fields">
+            <label>SMTP hostname <input name="host"></label>
+            <label>Port <input name="port" type="number" min="1" max="65535" value="587"></label>
+            <label>Sender email address <input name="sender" type="email"></label>
+            <label>Recipient email address <input name="recipient" type="email"></label>
+            <label>SMTP username <input name="username"></label>
+            <label>SMTP password <input name="password" type="password" autocomplete="new-password"></label>
+          </div>
+          <p>Use an SMTP server that supports STARTTLS.</p>
+        </fieldset>
+        <label class="report-check"><input type="checkbox" name="auto_send" value="1"> Auto-send successful reports</label>
+        <p>Applies to manual and automatic investigations that finish after you enable it.</p>
+        <button class="button add-destination" type="submit">Add destination</button>
+      </form>
+      {% else %}<p class="destination-card">Add a connector to configure its report destinations.</p>{% endif %}
+    </section>
+  </div>
 </main>
 {% endblock %}

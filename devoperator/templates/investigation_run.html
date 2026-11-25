@@ -1,18 +1,78 @@
 {% extends 'base.html' %}
 {% block title %}Investigation {{ investigation.id[:8] }} · {{ active.name }}{% endblock %}
 {% block body %}
-<main class="connector-page investigation-page">
+<main class="connector-page investigation-page operator-page">
   <a class="back-link" href="{{ url_for('dashboard', connector_id=active.id, flow_id=back_flow) }}">← Back to {{ active.name }}</a>
   <article class="connector-card">
+    <a href="{{ url_for('investigation_list') }}">All investigations</a>
     <h1>{{ active.name }} investigation</h1>
     <p>{% if investigation.flow_name %}<strong>{{ investigation.flow_name }}</strong> · {% endif %}{% if investigation.flow_environment %}{{ investigation.flow_environment|capitalize }} · {% endif %}Run <code>{{ investigation.id[:8] }}</code></p>
     <p>Requested by {{ investigation.actor or 'operator' }} · <time datetime="{{ investigation.created_at }}">{{ investigation.created_at }}</time></p>
     {% if investigation.finished_at %}<p>Finished <time datetime="{{ investigation.finished_at }}">{{ investigation.finished_at }}</time></p>{% endif %}
-    {% if investigation.status == 'succeeded' and investigation.summary and not investigation.expired %}
-    <a class="button" href="{{ url_for('investigation_report', connector_id=active.id, run_id=investigation.id) }}">Send investigation report</a>
+    {% if investigation.status == 'succeeded' and investigation.summary %}
+    <a class="button run-report-link" href="{{ url_for('investigation_report', connector_id=active.id, run_id=investigation.id) }}">Preview report{% if report_ready %} and choose destination{% endif %}</a>
+    {% if not report_ready %}<p>No report destination is configured for {{ report_environment }} on {{ active.name }}.
+      {% if can_configure_reports %}<a href="{{ url_for('report_settings') }}">Configure a destination</a>{% endif %}</p>{% endif %}
     {% endif %}
+    {% set run = investigation %}
+    {% include 'incident_report_sections.html' %}
+    {% set graph = investigation.evidence.dependencies if investigation.evidence else none %}
+    <section class="service-dependencies" aria-labelledby="dependencies-heading">
+      <h2 id="dependencies-heading">Service dependencies</h2>
+      {% set connections = review.links if review else (investigation.evidence.catalog_connections if investigation.evidence else []) %}
+      {% set topology = investigation.saved_topology or dependency_map(connections, graph.edges if graph else [], graph.services if graph else [], review.inferred if review else investigation.inferred_connections) %}
+      {% if investigation.evidence %}{% set topology = topology|with_service_links(investigation.evidence.service_links, investigation.flow_services or (topology.services if topology else []), investigation.evidence.service_roles) %}{% endif %}
+      {% if topology %}{% include 'dependency_map.html' %}{% endif %}
+      {% if investigation.saved_topology and graph and graph.edges %}
+      <details class="map-detail"><summary>Call evidence from this investigation</summary>
+        <ul>{% for edge in graph.edges %}<li>{{ edge.caller }} → {{ edge.peer }} · {{ edge.calls }} observed · {{ edge.failures }} failed ·
+          <a href="#{{ edge.evidence_id }}-line-{{ edge.line }}">View source</a></li>{% endfor %}</ul>
+      </details>{% endif %}
+      {% if review and review.pending %}
+      <button type="button" class="button" data-review-open>Review discovered dependencies ({{ review.pending|length }})</button>
+      <dialog data-dependency-review aria-labelledby="review-heading">
+        <h2 id="review-heading">Review discovered dependencies</h2>
+        <p>{{ investigation.flow_name }} · {{ investigation.flow_environment }}</p>
+        {% for item in review.pending %}
+        <form method="post" action="{{ url_for('review_dependency', connector_id=active.id, run_id=investigation.id) }}">
+          <input type="hidden" name="csrf" value="{{ session.csrf }}"><input type="hidden" name="signal" value="{{ item.id }}">
+          <h3>{{ item.provider|capitalize if '.' not in item.provider else item.provider }}</h3>
+          <ul>{% for observation in item.observations %}<li>{{ observation.caller }} · <code>{{ observation.signal }}</code></li>{% endfor %}</ul>
+          <label>Team dependency catalog
+            <select name="provider">
+              {% for entry in review.entries %}<option value="{{ entry.provider }}" {% if item.match == entry.provider %}selected{% endif %}>{{ entry.provider }}{% if entry.status_url %} · {{ entry.status_url }}{% endif %}</option>{% endfor %}
+              <option value="+" {% if not item.match %}selected{% endif %}>Create catalog entry</option>
+            </select>
+          </label>
+          <fieldset data-new-provider><label>Provider name <input name="name" value="{{ item.name }}" maxlength="63" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,62}"></label>
+          <label>Status page (optional) <input name="status_url" type="url" value="{{ item.status_url }}" placeholder="https://status.example.com"></label></fieldset>
+          <button class="button">Save connection</button> <button class="button" name="action" value="dismiss" formnovalidate>Dismiss suggestion</button>
+        </form>{% endfor %}
+        <button class="button" type="button" data-review-close>Review later</button>
+      </dialog>{% endif %}
+      {% if graph and graph.limited %}<p>Additional observed dependencies were omitted from this view.</p>{% endif %}
+      {% if not topology %}
+        {% if investigation.expired %}<p>The dependency evidence window expired.</p>
+        {% elif investigation.status in ['queued', 'running'] %}<p>Waiting for scoped evidence.</p>
+        {% else %}<p>No service calls or configured provider connections were found in the selected evidence.</p>{% endif %}
+      {% endif %}
+      {% set provider_status = investigation.evidence.provider_status if investigation.evidence else none %}
+      {% if provider_status %}
+      <h3>Provider status</h3>
+      <ul class="dependency-edges">
+        {% for status in provider_status %}
+        <li id="{{ status.evidence_id }}"><strong>{{ status.peer }} · {{ status.provider }} {{ status.component }}</strong>
+          <p>{{ status.component_status|replace('_', ' ')|capitalize }} · Checked <time datetime="{{ status.checked_at }}">{{ status.checked_at }}</time></p>
+          <a class="back-link" href="{{ status.source }}">Official status page</a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+    <div class="operator-grid run-columns"><section>
     {% set dedicated_run = true %}
     {% include 'investigation_activity.html' %}
+    </section><aside class="operator-side">
     {% if investigation.evidence %}
     <h2>Inventory evidence</h2>
     <p><code>{{ investigation.evidence.evidence_id }}</code> · Observed <time datetime="{{ investigation.evidence.observed_at }}">{{ investigation.evidence.observed_at }}</time></p>
@@ -30,13 +90,14 @@
       <p><code>{{ log.evidence_id }}</code>{% if log.since %} · {{ log.since }} to {{ log.until }} · Requested up to {{ log.limit }} lines{% endif %}</p>
       {% if log.tail_limit_reached %}<p>The Docker tail reached the line limit. Earlier logs may exist in this window.</p>{% endif %}
       {% if log.truncated %}<p>Some log text was shortened or omitted to fit the retention limits.</p>{% endif %}
-      <pre class="investigation-evidence">{{ log.lines|join('\n') or 'No log lines were returned in this window.' }}</pre>
+      <pre class="investigation-evidence">{% for line in log.lines %}<span id="{{ log.evidence_id }}-line-{{ loop.index }}">{{ line }}</span>{{ '\n' if not loop.last }}{% else %}No log lines were returned in this window.{% endfor %}</pre>
+      {% if log.diagnostic_lines %}<h4>Read-only checks</h4><pre class="investigation-evidence">{{ log.diagnostic_lines|join('\n') }}</pre>{% endif %}
       {% else %}<p>{{ log.reason }}</p>{% endif %}
     </details>
     {% endfor %}
     {% endif %}
     <h2>Evidence gaps</h2>
-    {% if investigation.expired %}<p>The evidence retention window has ended.</p>
+    {% if investigation.expired %}<p>Raw inventory and logs expired after one hour.</p>
     {% elif investigation.status in ['queued', 'running'] %}<p>Evidence collection and analysis are in progress.</p>
     {% elif investigation.evidence and investigation.evidence.logs %}
       {% set missing = investigation.evidence.logs|rejectattr('status', 'equalto', 'collected')|list %}
@@ -48,6 +109,7 @@
     {% elif investigation.status == 'failed' %}<p>Review the recorded failure, then refresh the connector inventory before retrying.</p>
     {% elif investigation.status == 'succeeded' %}<p>Check the findings against the recorded evidence before acting on any suggested cause.</p>
     {% else %}<p>Follow the activity above while the worker completes this run.</p>{% endif %}
+    </aside></div>
   </article>
 </main>
 {% endblock %}

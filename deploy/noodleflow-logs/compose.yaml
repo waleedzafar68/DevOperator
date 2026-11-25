@@ -1,0 +1,25 @@
+name: noodleflow-dev-telemetry
+services:
+  alloy:
+    image: grafana/alloy:v1.22.0
+    restart: unless-stopped
+    command: [run, --storage.path=/var/lib/alloy, /etc/alloy/config.alloy]
+    volumes:
+      - ./config.alloy:/etc/alloy/config.alloy:ro
+      - positions:/var/lib/alloy
+      - ${FRONTEND_LOG_DIR:?run setup.sh}:/sources/frontend:ro
+      - ${BACKEND_LOG_DIR:?run setup.sh}:/sources/backend:ro
+      - ${POSTGRES_LOG_DIR:?run setup.sh}:/sources/postgres:ro
+      - ${REDIS_LOG_DIR:?run setup.sh}:/sources/redis:ro
+    security_opt: [no-new-privileges:true]
+  loki:
+    image: grafana/loki:3.7.10
+    restart: unless-stopped
+    command: [-config.file=/etc/loki/dev.yaml]
+    ports: ["127.0.0.1:3100:3100"]
+    volumes:
+      - ./loki.yaml:/etc/loki/dev.yaml:ro
+      - data:/loki
+volumes:
+  positions:
+  data:

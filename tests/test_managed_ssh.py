@@ -15,6 +15,30 @@ PASSWORD = 'test ssh password with spaces'
 
 
 class ManagedSshTests(ConnectorFixture, unittest.TestCase):
+    def test_list_only_streams_scoped_output_without_log_read(self):
+        from devoperator.managed_ssh import docker_evidence
+        transcript = []
+        def command(settings, host, shell, **options):
+            self.assertIn('docker ps', shell)
+            self.assertNotIn('docker logs', shell)
+            callback = options['on_output']
+            callback(b'web running\npassword=never')
+            self.assertIn('web running', transcript)
+            callback(b'-display\n-----BEGIN PRIVATE KEY-----\nprivate\n')
+            callback(b'-----END PRIVATE KEY-----\ncontact person@')
+            callback(b'example.test from 2001:db8::a\n')
+            return b'web running\n'
+        with patch('devoperator.managed_ssh._credential', return_value=b'fixture-pass'), \
+                patch('devoperator.managed_ssh._pinned_command', side_effect=command):
+            docker_evidence({'auth_method':'password'}, 'key', None, 'a'*64, 'web', 10, 20, 30,
+                            checks=['project'], project='dev', recent_logs=False, legacy_inspect=False,
+                            trace=transcript.append)
+        self.assertNotIn('never-display', str(transcript))
+        self.assertNotIn('\nprivate', str(transcript))
+        self.assertNotIn('person@example.test', str(transcript))
+        self.assertNotIn('2001:db8::a', str(transcript))
+        self.assertIn('Command finished.', transcript)
+
     def managed(self, path='/connectors', **values):
         params = {'name': 'Noodleflow VM', 'host': 'node.example.test', 'port': '22',
                   'username': 'observer', 'fingerprint': '', 'csrf': self.csrf(self.client)}

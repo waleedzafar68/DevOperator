@@ -1,0 +1,36 @@
+local.file_match "dev" {
+  path_targets = [
+    {"__path__" = "/sources/frontend/*-json.log", "service" = "frontend", "environment" = "development", "project" = "noodleflow"},
+    {"__path__" = "/sources/backend/*-json.log", "service" = "backend", "environment" = "development", "project" = "noodleflow"},
+    {"__path__" = "/sources/postgres/*-json.log", "service" = "postgres", "environment" = "development", "project" = "noodleflow"},
+    {"__path__" = "/sources/redis/*-json.log", "service" = "redis", "environment" = "development", "project" = "noodleflow"},
+  ]
+}
+
+loki.source.file "dev" {
+  targets       = local.file_match.dev.targets
+  forward_to    = [loki.process.dev.receiver]
+  tail_from_end = true
+}
+
+// Export a fixed vocabulary until the approved free-text field policy is known.
+loki.process "dev" {
+  stage.docker {}
+  stage.template {
+    source   = "signal"
+    template = "{{ if regexMatch \"(?i)(ECONNREFUSED|connection refused|could not connect to server)\" .Entry }}connection_refused{{ else if regexMatch \"(?i)(shutdown request|shutting down)\" .Entry }}shutdown{{ else if regexMatch \"(?i)(FATAL|ERROR|exception)\" .Entry }}application_error{{ else }}log_activity{{ end }}"
+  }
+  stage.output {
+    source = "signal"
+  }
+  stage.label_keep {
+    values = ["service", "environment", "project", "stream"]
+  }
+  forward_to = [loki.write.private.receiver]
+}
+
+loki.write "private" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

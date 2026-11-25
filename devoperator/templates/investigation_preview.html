@@ -1,27 +1,32 @@
 {% extends 'base.html' %}
 {% block title %}Review investigation · {{ connector.name }} · DevOperator{% endblock %}
 {% block body %}
-<main class="connector-page investigation-page">
+<main class="connector-page investigation-page operator-page">
   <a class="back-link" href="{{ url_for('dashboard', connector_id=connector.id, flow_id=workflow.flow_id) }}">← Back to inventory</a>
   <section class="connector-card">
     <h1>Review investigation</h1>
     <p><strong>{{ connector.name }}</strong>{% if target %} · {{ target }}{% endif %}</p>
-    <dl>
+    <div class="operator-grid"><div><dl>
       {% if workflow.name %}<dt>Flow</dt><dd>{{ workflow.name }}{% if workflow.environment %} · {{ workflow.environment }}{% endif %}{% if workflow.project %} · {{ workflow.project }}{% endif %}</dd>{% endif %}
       <dt>Model</dt><dd>{{ model }}</dd>
       <dt>HolmesGPT endpoint</dt><dd>{{ endpoint }}</dd>
       <dt>Inventory observed</dt><dd><time>{{ rows_observed }}</time></dd>
-      <dt>Docker logs</dt><dd>{% if logs %}Last {{ workflow.log_minutes }} minutes, up to {{ log_lines }} lines total across {{ logs|length }} approved container{{ 's' if logs|length != 1 }}.{% else %}Inventory only. No Docker logs will be collected.{% endif %}</dd>
+      {% if logs and workflow.diagnostics %}<dt>Approved diagnostic checks</dt><dd>{% for key in workflow.diagnostics %}{{ read_commands[key] }}{{ ', ' if not loop.last }}{% endfor %}</dd>{% endif %}
+      {% if logs and workflow.recent_logs and workflow.legacy_inspect %}<dt>Runtime evidence with logs</dt><dd>Exit code, OOM flag and restart count</dd>{% endif %}
+      {% if workflow.focus %}<dt>Investigation focus</dt><dd>{{ workflow.focus }}</dd>{% endif %}
+      {% if workflow.planning %}<dt>Brief preparation</dt><dd>One planning call before analysis</dd>{% endif %}
+      <dt>Docker logs</dt><dd>{% if logs and workflow.recent_logs %}Last {{ workflow.log_minutes }} minutes, up to {{ log_lines }} lines total across {{ logs|length }} approved container{{ 's' if logs|length != 1 }}.{% elif logs %}Only the selected diagnostic checks will run.{% else %}Inventory only. No Docker logs will be collected.{% endif %}</dd>
     </dl>
-    <h2>Selected containers</h2>
+    </div><div><h2>Selected containers</h2>
     <ul>{% for row in rows %}
-      <li><strong>{{ row.name }}</strong> <code>{{ row.id[:12] }}</code> · {% if row.name in logs %}Inventory and logs{% if line_limits %} · up to {{ line_limits[row.name] }} lines{% endif %}{% else %}Inventory only{% endif %}</li>
+      <li><strong>{{ row.name }}</strong> <code>{{ row.id[:12] }}</code> · {% if row.name in logs %}{{ 'Inventory and logs' if workflow.recent_logs else 'Inventory and approved checks' }}{% if line_limits and workflow.recent_logs %} · up to {{ line_limits[row.name] }} lines{% endif %}{% else %}Inventory only{% endif %}</li>
     {% else %}<li>The connector inventory is empty.</li>{% endfor %}</ul>
+    </div></div>
     <form method="post" action="{{ url_for('investigate_connector', connector_id=connector.id, flow_id=workflow.flow_id) }}">
       <input type="hidden" name="csrf" value="{{ session.csrf }}">
       <input type="hidden" name="flow_id" value="{{ workflow.flow_id or 'default' }}">
       <input type="hidden" name="preview" value="{{ preview }}">
-      {% if logs %}<label><input type="checkbox" name="inventory_only" value="1"> Use inventory only and skip Docker logs</label>{% endif %}
+      {% if logs %}<label><input type="checkbox" name="inventory_only" value="1"> Use inventory only and skip remote checks</label>{% endif %}
       <button class="button" type="submit">Confirm investigation</button>
     </form>
   </section>
